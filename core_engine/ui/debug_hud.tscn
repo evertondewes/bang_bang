@@ -1,0 +1,63 @@
+[gd_scene load_steps=2 format=3 uid="uid://debughud001"]
+
+[ext_resource type="Script" path="res://ui/debug_hud.gd" id="1_script"]
+
+[node name="DebugHUD" type="CanvasLayer"]
+script = ExtResource("1_script")
+
+[node name="Margin" type="MarginContainer" parent="."]
+anchors_preset = 10
+anchor_right = 1.0
+offset_bottom = 120.0
+grow_horizontal = 2
+theme_override_constants/margin_left = 40
+theme_override_constants/margin_top = 20
+theme_override_constants/margin_right = 40
+
+[node name="HBox" type="HBoxContainer" parent="Margin"]
+layout_mode = 2
+
+[node name="VBoxLeft" type="VBoxContainer" parent="Margin/HBox"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="LblScore" type="Label" parent="Margin/HBox/VBoxLeft"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0, 1, 0.8, 1)
+theme_override_colors/font_shadow_color = Color(0, 0, 0, 0.8)
+theme_override_constants/shadow_offset_x = 2
+theme_override_constants/shadow_offset_y = 2
+theme_override_font_sizes/font_size = 38
+text = "PONTUAÇÃO: 00000"
+
+[node name="LblHits" type="Label" parent="Margin/HBox/VBoxLeft"]
+layout_mode = 2
+theme_override_colors/font_color = Color(1, 1, 1, 1)
+theme_override_font_sizes/font_size = 26
+text = "ACERTOS: 0 / 0"
+
+[node name="VBoxRight" type="VBoxContainer" parent="Margin/HBox"]
+layout_mode = 2
+size_flags_horizontal = 3
+alignment = 2
+
+[node name="LblAccuracy" type="Label" parent="Margin/HBox/VBoxRight"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.2, 1, 0.4, 1)
+theme_override_font_sizes/font_size = 28
+text = "PRECISÃO: 100.0%"
+horizontal_alignment = 2
+
+[node name="LblActive" type="Label" parent="Margin/HBox/VBoxRight"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.9, 1, 1)
+theme_override_font_sizes/font_size = 24
+text = "ALVOS ATIVOS: 0"
+horizontal_alignment = 2
+
+[node name="LblFPS" type="Label" parent="Margin/HBox/VBoxRight"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.6, 0.6, 0.6, 1)
+theme_override_font_sizes/font_size = 18
+text = "FPS: 60"
+horizontal_alignment = 2

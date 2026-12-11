@@ -1,0 +1,743 @@
+"""
+BangBang Engine - Laser Tracker Universal com Autoteste Inicial Otimizado & Autofix
+Fluxo de Inicialização (< 2.5s):
+1. [AUTOFIX PID & USB] Encerra instâncias órfãs anteriores e localiza automaticamente a XWF-1080P (1920x1080).
+2. [AUTOFIX NOISE FLOOR] Mede o piso de ruído térmico/ISO real do sensor CMOS e calibra o detection_threshold ótimo.
+3. [AUTOTESTE DE PROJEÇÃO & FORMAS] Lê a moldura ciano (contorno fechado imune a ruído) e verifica as 3 formas
+   geométricas projetadas pelo Godot (Quadrado Esquerdo, Triângulo Topo, Círculo Direito) no espaço 1920x1080.
+   - Se a projeção não estiver visível na parede, envia SWAP_MONITOR para o Godot pular para a tela do projetor!
+4. [AUTOTESTE DE FEEDBACK & TIRO SINTÉTICO] Solicita desligamento das formas internas para medir a latência real
+   do Miracast/Projetor em ms, injeta um pulso sintético de laser vermelho sobre o frame real para validar o pipeline
+   sub-pixel e envia SELFTEST_REPORT completo para o Godot liberar a partida!
+"""
+
+import cv2
+import numpy as np
+import json
+import time
+import socket
+import os
+import sys
+import signal
+
+TRACKER_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(TRACKER_DIR, "calibration.json")
+PID_FILE = os.path.join(TRACKER_DIR, "tracker.pid")
+REPORT_FILE = os.path.join(TRACKER_DIR, "selftest_report.json")
+DEBUG_SHOT_FILE = os.path.join(TRACKER_DIR, "last_shot_debug.jpg")
+DEBUG_CALIB_FILE = os.path.join(TRACKER_DIR, "last_calib_debug.jpg")
+DEBUG_CALIB_RAW_FILE = os.path.join(TRACKER_DIR, "last_calib_raw.jpg")
+DEBUG_WARPED_SHAPES_FILE = os.path.join(TRACKER_DIR, "last_selftest_shapes_warped.jpg")
+
+UDP_IP = "127.0.0.1"
+UDP_PORT = 49555
+CALIB_LISTEN_PORT = 49556
+
+DEFAULT_VALID_CORNERS = [
+    [739, 160],
+    [1554, 137],
+    [1602, 880],
+    [735, 866]
+]
+
+# Posições esperadas das 3 formas geométricas de autoteste projetadas pelo BaseStage (em 1920x1080)
+EXPECTED_TEST_SHAPES = [
+    ("QUADRADO_ESQ", 520.0, 560.0),
+    ("TRIANGULO_TOPO", 960.0, 320.0),
+    ("CIRCULO_DIR", 1400.0, 560.0),
+]
+
+
+def cleanup_previous_instance():
+    """[AUTOFIX 1] Garante que nenhum processo python antigo segure o driver USB da câmera."""
+    my_pid = os.getpid()
+    # 1. Envia QUIT via UDP caso uma instância esteja escutando
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(b"QUIT", (UDP_IP, CALIB_LISTEN_PORT))
+        s.close()
+    except Exception:
+        pass
+
+    # 2. Se existir PID salvo, encerra forçadamente no Windows se não for o próprio processo
+    if os.path.exists(PID_FILE):
+        try:
+            with open(PID_FILE, "r", encoding="utf-8") as f:
+                old_pid = int(f.read().strip())
+            if old_pid > 0 and old_pid != my_pid:
+                os.kill(old_pid, signal.SIGTERM)
+                time.sleep(0.15)
+        except Exception:
+            pass
+
+    try:
+        with open(PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(my_pid))
+    except Exception:
+        pass
+
+
+def order_points(pts):
+    rect = np.zeros((4, 2), dtype="float32")
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]      # Top-Left
+    rect[2] = pts[np.argmax(s)]      # Bottom-Right
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]   # Top-Right
+    rect[3] = pts[np.argmax(diff)]   # Bottom-Left
+    return rect.astype(int).tolist()
+
+
+def is_valid_screen_quad(corners):
+    """Garante que o quadrilátero detectado é a tela projetada real (e não a parede inteira ou metade da tela)."""
+    if not corners or len(corners) != 4:
+        return False
+    tl, tr, br, bl = corners
+    top_w = tr[0] - tl[0]
+    bot_w = br[0] - bl[0]
+    left_h = bl[1] - tl[1]
+    right_h = br[1] - tr[1]
+    # Largura típica da projeção na XWF-1080P: ~750..1350px (rejeita >1550px que seria a foto inteira 1920px!)
+    if not (520 <= top_w <= 1550 and 520 <= bot_w <= 1550):
+        return False
+    # Altura típica: ~400..960px (rejeita >=1030px que seria a borda total do sensor 1080p!)
+    if not (380 <= left_h <= 1010 and 380 <= right_h <= 1010):
+        return False
+    if min(top_w, bot_w) / float(max(top_w, bot_w)) < 0.65:
+        return False
+    return True
+
+
+from dshow_devices import resolve_xwf_dshow_index
+
+
+def find_xwf_camera_index(preferred_idx=2, req_w=1920, req_h=1080):
+    """[AUTOFIX 2] Consulta diretamente a tabela COM do DirectShow pelo nome/VID ('XWF-1080P' / 'vid_1bcf')
+    e abre SOMENTE essa porta USB, sem jamais tocar na câmera virtual do celular (Phone Link) ou OBS!"""
+    exact_idx, exact_name, all_devs = resolve_xwf_dshow_index("XWF-1080P", "vid_1bcf")
+    if exact_idx is not None:
+        cap = cv2.VideoCapture(exact_idx, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            print(f"[AUTOFIX CAMERA] '{exact_name}' aberta diretamente por hardware ID no indice {exact_idx} ({w}x{h}) — ignorando {len(all_devs)-1} outras cameras.")
+            return exact_idx, cap
+        cap.release()
+
+    # Fallback seguro: testa apenas dispositivos USB físicos (ignora Virtual Camera / Phone Link / OBS)
+    usb_indices = [
+        i for (i, name, path) in all_devs
+        if "virtual" not in name.lower() and "phone" not in name.lower() and "swd#vcam" not in path.lower()
+    ]
+    if not usb_indices:
+        usb_indices = [preferred_idx]
+
+    for idx in usb_indices:
+        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        ret, frame = cap.read()
+        if ret and frame is not None and w >= 1920 and h >= 1080:
+            print(f"[AUTOFIX CAMERA] Camera USB 1080p aberta no indice {idx} ({w}x{h})")
+            return idx, cap
+        cap.release()
+
+    return preferred_idx, None
+
+
+class LaserTracker:
+    def __init__(self, config_path=CONFIG_FILE):
+        cleanup_previous_instance()
+        self.config_path = config_path
+        self.load_config()
+        self.matrix = None
+        self.inv_matrix = None
+        self.screen_poly = None
+        self.mask = None
+        self.update_matrix()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._recent_impacts = []
+        self.noise_floor_p999 = 12.0
+        self.noise_max_observed = 20.0
+        self.adaptive_threshold = 28
+
+        self.cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.cmd_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.cmd_sock.bind((UDP_IP, CALIB_LISTEN_PORT))
+            self.cmd_sock.setblocking(False)
+        except Exception as e:
+            print("Aviso ao abrir porta UDP de controle:", e)
+
+    def load_config(self):
+        default_config = {
+            "camera_index": 2,
+            "camera_width": 1920,
+            "camera_height": 1080,
+            "screen_width": 1920,
+            "screen_height": 1080,
+            "quad_corners": DEFAULT_VALID_CORNERS,
+            "detection_threshold": 28,
+            "min_spot_area": 1,
+            "max_spot_area": 350,
+            "cooldown_ms": 170
+        }
+        if os.path.exists(self.config_path):
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                self.config = json.load(f)
+            if not is_valid_screen_quad(self.config.get("quad_corners")):
+                print("[AUTOFIX CONFIG] Substituindo quad_corners invalido pelos cantos reais da parede.")
+                self.config["quad_corners"] = DEFAULT_VALID_CORNERS
+                self.save_config()
+        else:
+            self.config = default_config
+            self.save_config()
+
+    def save_config(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(self.config, f, indent=2)
+
+    def update_matrix(self):
+        src = np.array(self.config["quad_corners"], dtype=np.float32)
+        self.screen_poly = np.array(self.config["quad_corners"], dtype=np.int32)
+        dst = np.array([
+            [0, 0],
+            [self.config["screen_width"], 0],
+            [self.config["screen_width"], self.config["screen_height"]],
+            [0, self.config["screen_height"]]
+        ], dtype=np.float32)
+        self.matrix = cv2.getPerspectiveTransform(src, dst)
+        self.inv_matrix = cv2.getPerspectiveTransform(dst, src)
+        self.mask = np.zeros((self.config["camera_height"], self.config["camera_width"]), dtype=np.uint8)
+        cv2.fillPoly(self.mask, [self.screen_poly], 255)
+
+    def send_udp(self, text):
+        try:
+            self.sock.sendto(text.encode("utf-8"), (UDP_IP, UDP_PORT))
+        except Exception:
+            pass
+
+    def send_laser_shot(self, sx, sy):
+        self.send_udp(f"{sx:.1f},{sy:.1f}")
+
+    def map_to_screen(self, cam_x, cam_y):
+        pt = np.array([[[float(cam_x), float(cam_y)]]], dtype=np.float32)
+        warped = cv2.perspectiveTransform(pt, self.matrix)
+        sx = float(warped[0][0][0])
+        sy = float(warped[0][0][1])
+        sx = max(0.0, min(float(self.config["screen_width"] - 1), sx))
+        sy = max(0.0, min(float(self.config["screen_height"] - 1), sy))
+        return sx, sy
+
+    def map_screen_to_camera(self, sx, sy):
+        pt = np.array([[[float(sx), float(sy)]]], dtype=np.float32)
+        cam_pt = cv2.perspectiveTransform(pt, self.inv_matrix)
+        return float(cam_pt[0][0][0]), float(cam_pt[0][0][1])
+
+    def compute_pure_red(self, frame):
+        """Extrai excesso vermelho suavizado levemente (3x3) para esmagar granulação ISO de 1 pixel sem apagar o laser."""
+        b, g, r = cv2.split(frame)
+        # Suavização leve 3x3 reduz o ruído térmico ISO pela metade preservando o pico do laser
+        r_clean = cv2.GaussianBlur(r, (3, 3), 0.6)
+        g_clean = cv2.GaussianBlur(g, (3, 3), 0.6)
+        b_clean = cv2.GaussianBlur(b, (3, 3), 0.6)
+        bg_ref = cv2.max(g_clean, cv2.multiply(b_clean, 0.5))
+        pure_red = cv2.subtract(r_clean, bg_ref)
+        return r, r_clean, pure_red
+
+    def measure_and_autofix_noise_floor(self, cap, num_pairs=6):
+        """[AUTOFIX 3] Mede o ruído quadro-a-quadro real da câmera e ajusta o threshold acima do piso térmico."""
+        p999_list = []
+        max_list = []
+        ret, prev_f = cap.read()
+        if not ret or prev_f is None:
+            return
+        _, _, prev_pr = self.compute_pure_red(prev_f)
+
+        for _ in range(num_pairs):
+            ret, cur_f = cap.read()
+            if not ret or cur_f is None:
+                continue
+            _, _, cur_pr = self.compute_pure_red(cur_f)
+            delta = cv2.subtract(cur_pr, prev_pr)
+            p999_list.append(float(np.percentile(delta, 99.98)))
+            max_list.append(float(delta.max()))
+            prev_pr = cur_pr
+
+        if max_list:
+            self.noise_floor_p999 = float(np.median(p999_list))
+            self.noise_max_observed = float(max(max_list))
+            # Coloca o limiar com margem segura acima do ruído térmico observado (entre 22 e 44)
+            optimal_thresh = int(max(22.0, min(44.0, max(self.noise_floor_p999 + 10.0, self.noise_max_observed + 5.0))))
+            self.adaptive_threshold = optimal_thresh
+            self.config["detection_threshold"] = optimal_thresh
+            self.save_config()
+            print(f"[AUTOFIX NOISE] P99.98={self.noise_floor_p999:.1f} | PicoRuido={self.noise_max_observed:.1f} -> Threshold calibrado={optimal_thresh}")
+
+    def detect_frame_and_shapes(self, frame):
+        """
+        Detecta os 4 cantos da moldura ciano usando o MAIOR CONTORNO CONECTADO (imune a ruído da parede)
+        e lê as 3 formas geométricas internas projetadas pelo Godot para validar alinhamento real!
+        """
+        try:
+            cv2.imwrite(DEBUG_CALIB_RAW_FILE, frame)
+        except Exception:
+            pass
+
+        b, g, r = cv2.split(frame)
+        cyan_sig = cv2.subtract(cv2.max(b, g), cv2.multiply(r, 0.5))
+        wall_bg = cv2.blur(cyan_sig, (91, 91))
+        highpass = cv2.subtract(cyan_sig, wall_bg)
+        highpass[:, :520] = 0
+        blur = cv2.GaussianBlur(highpass, (5, 5), 0)
+
+        peak_val = float(blur.max())
+        if peak_val < 42.0:
+            return False, 0, 999.0, peak_val
+
+        dyn_thresh = max(36, int(peak_val * 0.38))
+        _, binary = cv2.threshold(blur, dyn_thresh, 255, cv2.THRESH_BINARY)
+
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return False, 0, 999.0, peak_val
+
+        contours = sorted(contours, key=cv2.contourArea, reverse=True)
+        detected_corners = None
+
+        for c in contours[:3]:
+            area = cv2.contourArea(c)
+            if 150000 <= area <= 1350000:
+                hull = cv2.convexHull(c)
+                for eps in [0.015, 0.02, 0.03, 0.04, 0.05]:
+                    approx = cv2.approxPolyDP(hull, eps * cv2.arcLength(hull, True), True)
+                    if len(approx) == 4:
+                        cand = order_points(approx.reshape(4, 2))
+                        if is_valid_screen_quad(cand):
+                            detected_corners = cand
+                            break
+            if detected_corners:
+                break
+
+        if not detected_corners:
+            return False, 0, 999.0, peak_val
+
+        # Atualiza matriz de perspectiva com os 4 cantos cravados
+        self.config["quad_corners"] = detected_corners
+        self.save_config()
+        self.update_matrix()
+
+        try:
+            dbg = frame.copy()
+            poly = np.array(detected_corners, np.int32).reshape((-1, 1, 2))
+            cv2.polylines(dbg, [poly], True, (0, 255, 0), 3)
+            cv2.imwrite(DEBUG_CALIB_FILE, dbg)
+        except Exception:
+            pass
+
+        # Retifica a parede para 1920x1080 e verifica se enxerga as 3 formas geométricas internas!
+        warped = cv2.warpPerspective(frame, self.matrix, (1920, 1080))
+        wb, wg, wr = cv2.split(warped)
+        w_sig = cv2.subtract(cv2.max(wb, wg), cv2.multiply(wr, 0.5))
+        w_bg = cv2.blur(w_sig, (121, 121))
+        w_hp = cv2.subtract(w_sig, w_bg)
+        w_thresh_val = max(28, int(float(w_hp[175:905, 175:1745].max()) * 0.42))
+        _, w_bin = cv2.threshold(w_hp, w_thresh_val, 255, cv2.THRESH_BINARY)
+
+        # Isola apenas o miolo da tela (ignorando a moldura externa de 165px)
+        inner_mask = np.zeros_like(w_bin)
+        inner_mask[175:1080 - 175, 175:1920 - 175] = 255
+        shapes_bin = cv2.bitwise_and(w_bin, inner_mask)
+
+        s_contours, _ = cv2.findContours(shapes_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        found_centers = []
+        for sc in s_contours:
+            a = cv2.contourArea(sc)
+            if 2200 <= a <= 85000:
+                mm = cv2.moments(sc)
+                if mm["m00"] > 0:
+                    cx = mm["m10"] / mm["m00"]
+                    cy = mm["m01"] / mm["m00"]
+                    found_centers.append((cx, cy))
+                    cv2.drawContours(warped, [sc], -1, (0, 255, 0), 3)
+                    cv2.circle(warped, (int(cx), int(cy)), 8, (0, 255, 255), -1)
+
+        matched_shapes = 0
+        errors = []
+        for name, ex, ey in EXPECTED_TEST_SHAPES:
+            best_d = 9999.0
+            for (fx, fy) in found_centers:
+                d = float(np.hypot(fx - ex, fy - ey))
+                if d < best_d:
+                    best_d = d
+            if best_d <= 85.0:
+                matched_shapes += 1
+                errors.append(best_d)
+                cv2.circle(warped, (int(ex), int(ey)), 14, (255, 100, 0), 2)
+
+        avg_err = float(np.mean(errors)) if errors else 999.0
+        try:
+            cv2.imwrite(DEBUG_WARPED_SHAPES_FILE, warped)
+        except Exception:
+            pass
+
+        return True, matched_shapes, avg_err, peak_val
+
+    def detect_laser_in_pair(self, prev_r_raw, prev_pure_red, frame, current_time):
+        """Executa o detector sub-pixel em um par de quadros e retorna (cx, cy, sx, sy, score) ou None."""
+        raw_r, r_clean, pure_red = self.compute_pure_red(frame)
+
+        red_excess_delta = cv2.subtract(pure_red, prev_pure_red)
+        raw_r_delta = cv2.subtract(r_clean, prev_r_raw)
+        laser_delta = cv2.max(red_excess_delta, cv2.min(raw_r_delta, pure_red))
+        laser_delta = cv2.bitwise_and(laser_delta, self.mask)
+
+        if self._recent_impacts:
+            self._recent_impacts = [(ix, iy, exp) for (ix, iy, exp) in self._recent_impacts if exp > current_time]
+            for (ix, iy, _) in self._recent_impacts:
+                cv2.circle(laser_delta, (int(ix), int(iy)), 24, 0, -1)
+
+        thresh_val = self.adaptive_threshold
+        # Veto global amplo (3500 pixels) apenas contra clarões gigantes de luz na sala,
+        # jamais bloqueando por granulação ISO do sensor!
+        active_px = int(np.count_nonzero(laser_delta > thresh_val))
+        if active_px == 0 or active_px > 3500:
+            return None, r_clean, pure_red
+
+        _, thresh = cv2.threshold(laser_delta, thresh_val, 255, cv2.THRESH_BINARY)
+        kernel = np.ones((3, 3), np.uint8)
+        thresh_grouped = cv2.dilate(thresh, kernel, iterations=1)
+
+        contours, _ = cv2.findContours(thresh_grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best_sub_spot = None
+        best_score = 0
+
+        # Se houver muitos pequenos grãos por oscilação da câmera, avalia apenas os 12 maiores/mais fortes
+        if len(contours) > 25:
+            return None, r_clean, pure_red
+
+        for c in contours:
+            x, y, w, h = cv2.boundingRect(c)
+            if w > 34 or h > 34:
+                continue
+
+            ry0, ry1 = max(0, y - 2), min(raw_r.shape[0], y + h + 2)
+            rx0, rx1 = max(0, x - 2), min(raw_r.shape[1], x + w + 2)
+
+            patch_delta = laser_delta[ry0:ry1, rx0:rx1]
+            peak_delta = int(patch_delta.max())
+            if peak_delta < thresh_val:
+                continue
+
+            patch_raw_r = raw_r[ry0:ry1, rx0:rx1]
+            patch_pure = pure_red[ry0:ry1, rx0:rx1]
+            peak_r = int(patch_raw_r.max())
+            peak_pure_red = int(patch_pure.max())
+
+            aprox_cy = int(y + h / 2)
+            aprox_cx = int(x + w / 2)
+            by0, by1 = max(0, aprox_cy - 13), min(raw_r.shape[0], aprox_cy + 14)
+            bx0, bx1 = max(0, aprox_cx - 13), min(raw_r.shape[1], aprox_cx + 14)
+            local_bg_r = float(np.median(raw_r[by0:by1, bx0:bx1]))
+            local_bg_pure = float(np.median(pure_red[by0:by1, bx0:bx1]))
+            spatial_prominence = peak_r - local_bg_r
+            pure_prominence = peak_pure_red - local_bg_pure
+
+            if (peak_pure_red >= 18 or peak_r >= 210) and pure_prominence >= 16 and spatial_prominence >= 20 and peak_r >= 48:
+                score = int(peak_delta * 2 + peak_pure_red * 2 + max(0.0, spatial_prominence))
+                if score > best_score:
+                    best_score = score
+                    weights = patch_delta.astype(np.float32)
+                    weights = np.maximum(0.0, weights - (thresh_val * 0.5))
+                    total_w = weights.sum()
+                    if total_w > 0:
+                        gy, gx = np.indices(weights.shape)
+                        sub_x = rx0 + float((gx * weights).sum() / total_w)
+                        sub_y = ry0 + float((gy * weights).sum() / total_w)
+                    else:
+                        sub_x = float(aprox_cx)
+                        sub_y = float(aprox_cy)
+                    best_sub_spot = (sub_x, sub_y)
+
+        if best_sub_spot is not None:
+            cx, cy = best_sub_spot
+            sx, sy = self.map_to_screen(cx, cy)
+            return (cx, cy, sx, sy, best_score), r_clean, pure_red
+
+        return None, r_clean, pure_red
+
+    def run_synthetic_laser_selftest(self, base_frame):
+        """Injeta um feixe de laser vermelho 650nm realista no meio do frame real da câmera e mede o erro sub-pixel."""
+        target_sx, target_sy = 960.0, 540.0
+        cam_x, cam_y = self.map_screen_to_camera(target_sx, target_sy)
+        icx, icy = int(round(cam_x)), int(round(cam_y))
+        if not (10 <= icx < base_frame.shape[1] - 10 and 10 <= icy < base_frame.shape[0] - 10):
+            return False, 999.0
+
+        _, prev_r_clean, prev_pr = self.compute_pure_red(base_frame)
+        synth_frame = base_frame.copy()
+        # Simula ponto de laser distante (núcleo 3x3 vermelho brilhante R=240, G=35, B=35)
+        cv2.circle(synth_frame, (icx, icy), 2, (35, 35, 240), -1)
+
+        res, _, _ = self.detect_laser_in_pair(prev_r_clean, prev_pr, synth_frame, time.time())
+        if res is None:
+            return False, 999.0
+        _, _, det_sx, det_sy, _ = res
+        err_px = float(np.hypot(det_sx - target_sx, det_sy - target_sy))
+        return err_px <= 15.0, err_px
+
+    def execute_startup_selftest(self, cap):
+        """
+        Orquestra o Autoteste Inicial + Autofix em malha fechada com o Godot:
+        1. Estabiliza CMOS e calibra piso de ruído.
+        2. Procura Moldura + 3 Formas na parede (se não achar, envia SWAP_MONITOR para o Godot trocar de tela!).
+        3. Pede HIDE_SHAPES para medir o tempo de resposta (feedback) real do Miracast em ms.
+        4. Valida tiro sintético sub-pixel e salva relatório JSON + envia SELFTEST_OK ao Godot.
+        """
+        t_start = time.time()
+        self.send_udp("STATUS:Estabilizando camera XWF-1080P e medindo piso de ruido...")
+
+        frame = None
+        for _ in range(25):
+            ret, f = cap.read()
+            if ret and f is not None:
+                frame = f
+                if f.mean() > 8.0 and f.max() > 80:
+                    break
+            time.sleep(0.03)
+
+        self.measure_and_autofix_noise_floor(cap, num_pairs=5)
+
+        self.send_udp("STATUS:Lendo moldura e 3 formas geometricas na projecao...")
+        calib_ok = False
+        shapes_found = 0
+        shape_err = 999.0
+        swapped_monitor = False
+
+        # Tenta ler moldura + formas (com Autofix de troca de monitor se o jogo abriu na tela errada)
+        for attempt in range(8):
+            ret, f = cap.read()
+            if not ret or f is None:
+                time.sleep(0.08)
+                continue
+            frame = f
+            ok, n_shapes, s_err, peak = self.detect_frame_and_shapes(frame)
+            if ok and n_shapes >= 2:
+                calib_ok = True
+                shapes_found = n_shapes
+                shape_err = s_err
+                break
+            elif ok:
+                calib_ok = True
+                shapes_found = max(shapes_found, n_shapes)
+                shape_err = min(shape_err, s_err)
+
+            # Se após 3 leituras nenhum padrão ciano forte apareceu na parede, pede ao Godot para trocar de monitor!
+            if attempt == 3 and not calib_ok and not swapped_monitor:
+                print("[AUTOFIX DISPLAY] Padrao nao visto na parede! Solicitando SWAP_MONITOR ao Godot...")
+                self.send_udp("SWAP_MONITOR")
+                swapped_monitor = True
+                time.sleep(0.55)
+            else:
+                time.sleep(0.10)
+
+        # Fase 3: Medição de Feedback em malha fechada (pede ao Godot para apagar as 3 formas e mede a queda óptica)
+        feedback_ms = -1
+        if frame is not None:
+            # Mede brilho inicial na região da forma central (960, 320) na câmera
+            cx_top, cy_top = self.map_screen_to_camera(960, 320)
+            ix, iy = int(np.clip(cx_top, 30, 1890)), int(np.clip(cy_top, 30, 1050))
+            roi_before = float(frame[iy - 20:iy + 20, ix - 20:ix + 20].mean())
+
+            self.send_udp("HIDE_SHAPES")
+            t_hide = time.time()
+            for _ in range(18):
+                ret_h, f_h = cap.read()
+                if ret_h and f_h is not None:
+                    frame = f_h
+                    roi_now = float(f_h[iy - 20:iy + 20, ix - 20:ix + 20].mean())
+                    if roi_before - roi_now > 14.0:
+                        feedback_ms = int((time.time() - t_hide) * 1000)
+                        break
+                time.sleep(0.025)
+
+        # Fase 4: Teste sintético de disparo laser sub-pixel
+        synth_ok, synth_err = (False, 999.0)
+        if frame is not None:
+            synth_ok, synth_err = self.run_synthetic_laser_selftest(frame)
+            # Autofix extra: se o threshold ficou alto demais para o laser sintético, reduz suavemente
+            if not synth_ok and self.adaptive_threshold > 22:
+                self.adaptive_threshold = 22
+                self.config["detection_threshold"] = 22
+                self.save_config()
+                synth_ok, synth_err = self.run_synthetic_laser_selftest(frame)
+
+        elapsed_ms = int((time.time() - t_start) * 1000)
+        latency_to_use = feedback_ms if 40 <= feedback_ms <= 600 else 250
+
+        report = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "camera_index": self.config["camera_index"],
+            "quad_corners": self.config["quad_corners"],
+            "projection_frame_detected": calib_ok,
+            "shapes_detected_count": shapes_found,
+            "shapes_alignment_error_px": round(shape_err, 1),
+            "feedback_latency_ms": feedback_ms,
+            "recommended_history_window_ms": latency_to_use,
+            "noise_floor_p999": round(self.noise_floor_p999, 1),
+            "noise_peak": round(self.noise_max_observed, 1),
+            "autofix_threshold": self.adaptive_threshold,
+            "autofix_swapped_monitor": swapped_monitor,
+            "synthetic_laser_ok": synth_ok,
+            "synthetic_laser_error_px": round(synth_err, 2),
+            "selftest_duration_ms": elapsed_ms
+        }
+        try:
+            with open(REPORT_FILE, "w", encoding="utf-8") as f:
+                json.dump(report, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+        summary = (
+            f"SELFTEST_OK|cam={self.config['camera_index']}"
+            f"|calib={'OK' if calib_ok else 'CACHE'}"
+            f"|shapes={shapes_found}/3"
+            f"|lat={latency_to_use}ms"
+            f"|thr={self.adaptive_threshold}"
+            f"|laser={'OK' if synth_ok else 'WARN'}"
+        )
+        print("[AUTOTESTE CONCLUIDO]", summary)
+        self.send_udp(summary)
+        self.send_udp("CALIBRATED")
+
+    def run(self, show_debug=False):
+        pref_idx = self.config.get("camera_index", 2)
+        cam_idx, cap = find_xwf_camera_index(pref_idx, self.config["camera_width"], self.config["camera_height"])
+        if cap is None or not cap.isOpened():
+            print("Erro critico: Nao foi possivel localizar ou abrir a camera XWF-1080P.")
+            self.send_udp("STATUS:ERRO - Camera XWF-1080P nao encontrada!")
+            return
+
+        if cam_idx != self.config.get("camera_index"):
+            self.config["camera_index"] = cam_idx
+            self.save_config()
+
+        try:
+            cap.set(cv2.CAP_PROP_EXPOSURE, -4)
+        except Exception:
+            pass
+
+        self.adaptive_threshold = max(22, int(self.config.get("detection_threshold", 28)))
+        print("=== BangBang Engine Laser Tracker + Autoteste Inicial ===")
+
+        # Executa o Autoteste Inicial Otimizado + Autofix
+        self.execute_startup_selftest(cap)
+
+        prev_r_clean = None
+        prev_pure_red = None
+        last_shot_time = 0.0
+        last_heartbeat = time.time()
+        cooldown = self.config.get("cooldown_ms", 170) / 1000.0
+        ignore_until = time.time() + 0.45
+
+        window_name = "BangBang Laser Tracker - Debug"
+        if show_debug:
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(window_name, 960, 540)
+
+        while True:
+            now_cmd = time.time()
+            try:
+                while True:
+                    data, _ = self.cmd_sock.recvfrom(128)
+                    cmd = data.decode("utf-8").strip()
+                    last_heartbeat = now_cmd
+                    if cmd == "QUIT":
+                        print("Encerrando Laser Tracker via comando UDP...")
+                        cap.release()
+                        if show_debug:
+                            cv2.destroyAllWindows()
+                        return
+                    elif cmd == "PING":
+                        pass
+                    elif cmd == "CALIBRATE" or cmd == "SELFTEST":
+                        self.execute_startup_selftest(cap)
+                        ignore_until = time.time() + 0.5
+                        prev_r_clean = None
+                        prev_pure_red = None
+            except BlockingIOError:
+                pass
+            except Exception:
+                pass
+
+            # Watchdog: se o Godot fechou abruptamente (sem enviar PING por >12s no modo background), libera a câmera!
+            if not show_debug and (now_cmd - last_heartbeat) > 12.0:
+                print("[WATCHDOG] Jogo encerrado (sem heartbeat por 12s). Liberando camera XWF-1080P.")
+                break
+
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+
+            current_time = time.time()
+            detected_shot = None
+
+            if prev_r_clean is not None and prev_pure_red is not None and current_time >= ignore_until:
+                res, r_clean, pure_red = self.detect_laser_in_pair(prev_r_clean, prev_pure_red, frame, current_time)
+                if res is not None and (current_time - last_shot_time) > cooldown:
+                    cx, cy, sx, sy, best_score = res
+                    last_shot_time = current_time
+                    detected_shot = (cx, cy, sx, sy)
+                    print(f"[LASER!] Cam({cx:.1f}, {cy:.1f}) -> Jogo({sx:.1f}, {sy:.1f}) | Score={best_score}")
+                    self.send_laser_shot(sx, sy)
+                    self._recent_impacts.append((cx, cy, current_time + 0.55))
+
+                    try:
+                        dbg = frame.copy()
+                        pts = self.screen_poly.reshape((-1, 1, 2))
+                        cv2.polylines(dbg, [pts], True, (0, 255, 255), 2)
+                        cv2.circle(dbg, (int(cx), int(cy)), 22, (0, 255, 0), 2)
+                        cv2.drawMarker(dbg, (int(cx), int(cy)), (0, 255, 255), cv2.MARKER_CROSS, 30, 2)
+                        cv2.putText(dbg, f"Cam({cx:.0f},{cy:.0f}) -> Tela({sx:.0f},{sy:.0f})",
+                                    (max(10, int(cx) - 120), max(30, int(cy) - 30)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                        cv2.imwrite(DEBUG_SHOT_FILE, dbg)
+                    except Exception:
+                        pass
+            else:
+                _, r_clean, pure_red = self.compute_pure_red(frame)
+
+            prev_r_clean = r_clean
+            prev_pure_red = pure_red
+
+            if show_debug:
+                pts = self.screen_poly.reshape((-1, 1, 2))
+                cv2.polylines(frame, [pts], True, (0, 255, 255), 2)
+                if detected_shot:
+                    cx, cy, sx, sy = detected_shot
+                    cv2.circle(frame, (int(cx), int(cy)), 20, (0, 255, 0), 2)
+                    cv2.putText(frame, f"LASER: {sx:.0f},{sy:.0f}", (int(cx) + 25, int(cy)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                cv2.imshow(window_name, frame)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord('q') or key == 27:
+                    break
+            else:
+                time.sleep(0.001)
+
+        cap.release()
+        if show_debug:
+            cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    show_gui = "--gui" in sys.argv
+    tracker = LaserTracker()
+    tracker.run(show_debug=show_gui)

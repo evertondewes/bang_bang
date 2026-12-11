@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Runtime / estado efêmero do tracker
+tracker/tracker.pid
+
+# Cache do Godot
+core_engine/.godot/
+*.import
+
+# Sistema
+Thumbs.db
+desktop.ini
+.DS_Store

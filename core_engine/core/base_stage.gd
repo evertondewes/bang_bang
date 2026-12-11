@@ -1,0 +1,491 @@
+class_name BaseStage
+extends Node2D
+
+## Classe base genérica para qualquer jogo ou estágio da BangBang Engine.
+## Centraliza:
+## - Recepção UDP de disparos sub-pixel (49555) e comandos de calibração (49556)
+## - Ciclo de vida automático do processo Python (laser_tracker.py)
+## - Auto-calibração de 4 cantos luminosos ao iniciar e via tecla 'C'
+## - Cantoneiras discretas de referência estilo Sinden
+## - Resolução de impacto em alvos com compensação de latência Miracast Wi-Fi
+## - Feedback visual de tiro (flash ciano R=0 e marcadores de impacto seguros para a câmera)
+
+const AssetLoaderScript = preload("res://core/asset_loader.gd")
+const BaseTargetScript = preload("res://core/base_target.gd")
+const UDP_PORT: int = 49555
+const CALIB_CMD_PORT: int = 49556
+const OPTIC_SAFE_BG_COLOR: Color = Color(0.0, 0.102, 0.2, 1.0) # #001a33 (R=0)
+const CALIB_BG_COLOR: Color = Color(0.0, 0.0, 0.0, 1.0)
+
+@export var allow_mouse_debug: bool = false
+@export var enable_shot_screen_flash: bool = true
+@export var enable_shot_sound: bool = true
+@export var shot_marker_duration_sec: float = 0.30
+@export var shot_marker_screen_ratio: float = 0.0115 # Proporção +15% maior (~1.15% da tela)
+
+var udp: PacketPeerUDP = PacketPeerUDP.new()
+var cmd_udp: PacketPeerUDP = PacketPeerUDP.new()
+var tracker_pid: int = -1
+var is_calibrating: bool = false
+var calib_overlay: Node2D = null
+var calib_shapes_node: Node2D = null
+var calib_status_label: Label = null
+var corner_frame_layer: Node2D = null
+var _gunshot_stream: AudioStream = null
+var _heartbeat_accum: float = 0.0
+var _selftest_banner: Label = null
+
+func _ready() -> void:
+	randomize()
+	var err = udp.bind(UDP_PORT, "127.0.0.1")
+	if err == OK:
+		print("[BangBang BaseStage] Receptor de Laser UDP ativo em 127.0.0.1:", UDP_PORT)
+	else:
+		print("[BangBang BaseStage] Aviso: Porta UDP ", UDP_PORT, " retornou código ", err)
+
+	cmd_udp.set_dest_address("127.0.0.1", CALIB_CMD_PORT)
+
+	build_corner_reference_markers()
+	build_calibration_overlay()
+	_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
+	_on_stage_ready()
+	await move_window_to_preferred_screen()
+	run_startup_calibration()
+
+## Seleciona automaticamente o projetor (tela estendida secundária) se existir;
+## caso contrário, abre na tela principal do computador.
+func move_window_to_preferred_screen() -> void:
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var screen_count = DisplayServer.get_screen_count()
+	var primary_screen = DisplayServer.get_primary_screen()
+	var target_screen = primary_screen
+
+	for i in range(screen_count):
+		print("[BangBang BaseStage] Tela ", i, ": pos=", DisplayServer.screen_get_position(i), " size=", DisplayServer.screen_get_size(i))
+
+	if screen_count > 1:
+		for i in range(screen_count):
+			if i != primary_screen:
+				target_screen = i
+				break
+		print("[BangBang BaseStage] Tela estendida detectada (primária=", primary_screen, ")! Movendo jogo para o monitor/projetor índice ", target_screen)
+	else:
+		print("[BangBang BaseStage] Apenas 1 tela ativa. Abrindo no monitor principal índice ", target_screen)
+
+	apply_fullscreen_on_screen(target_screen)
+
+func apply_fullscreen_on_screen(screen_idx: int) -> void:
+	if screen_idx < 0 or screen_idx >= DisplayServer.get_screen_count():
+		return
+	var screen_pos = DisplayServer.screen_get_position(screen_idx)
+	var screen_size = DisplayServer.screen_get_size(screen_idx)
+	# No Windows, colocar primeiro em modo janela sem borda e forçar posição + tamanho exato da tela secundária
+	# evita que o driver volte a janela para o monitor primário ao ativar fullscreen
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, true)
+	DisplayServer.window_set_current_screen(screen_idx)
+	DisplayServer.window_set_position(screen_pos)
+	DisplayServer.window_set_size(screen_size)
+	print("[BangBang BaseStage] Janela posicionada no projetor: pos=", DisplayServer.window_get_position(), " size=", DisplayServer.window_get_size(), " screen=", DisplayServer.window_get_current_screen())
+
+func cycle_monitor() -> void:
+	var count = DisplayServer.get_screen_count()
+	if count <= 1:
+		return
+	var next_screen = (DisplayServer.window_get_current_screen() + 1) % count
+	print("[BangBang BaseStage] Alternando jogo para tela índice ", next_screen)
+	apply_fullscreen_on_screen(next_screen)
+
+## Sobrescrever nos jogos filhos para inicialização própria
+func _on_stage_ready() -> void:
+	pass
+
+## Sobrescrever nos jogos filhos quando a calibração terminar
+func _on_calibration_finished() -> void:
+	pass
+
+## Sobrescrever nos jogos filhos para processar cada disparo recebido (do laser ou debug)
+func process_shot(_shot_pos: Vector2) -> void:
+	pass
+
+func build_corner_reference_markers() -> void:
+	corner_frame_layer = Node2D.new()
+	corner_frame_layer.z_index = 90
+	add_child(corner_frame_layer)
+	var marker_color = Color(0.0, 0.88, 0.98, 0.9)
+	var corners = [
+		Rect2(0, 0, 38, 8), Rect2(0, 0, 8, 38),
+		Rect2(1920 - 38, 0, 38, 8), Rect2(1920 - 8, 0, 8, 38),
+		Rect2(1920 - 38, 1080 - 8, 38, 8), Rect2(1920 - 8, 1080 - 38, 8, 38),
+		Rect2(0, 1080 - 8, 38, 8), Rect2(0, 1080 - 38, 8, 38)
+	]
+	for r in corners:
+		var cr = ColorRect.new()
+		cr.position = r.position
+		cr.size = r.size
+		cr.color = marker_color
+		cr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		corner_frame_layer.add_child(cr)
+
+func build_calibration_overlay() -> void:
+	calib_overlay = Node2D.new()
+	calib_overlay.z_index = 100
+	add_child(calib_overlay)
+
+	var bg_black = ColorRect.new()
+	bg_black.position = Vector2.ZERO
+	bg_black.size = Vector2(1920, 1080)
+	bg_black.color = CALIB_BG_COLOR
+	bg_black.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	calib_overlay.add_child(bg_black)
+
+	var c_color = Color(0.0, 1.0, 0.95, 1.0)
+	var blocks = [
+		Rect2(0, 0, 140, 140),
+		Rect2(1920 - 140, 0, 140, 140),
+		Rect2(1920 - 140, 1080 - 140, 140, 140),
+		Rect2(0, 1080 - 140, 140, 140),
+		Rect2(0, 0, 1920, 20),
+		Rect2(0, 1080 - 20, 1920, 20),
+		Rect2(0, 0, 20, 1080),
+		Rect2(1920 - 20, 0, 20, 1080)
+	]
+	for b in blocks:
+		var cr = ColorRect.new()
+		cr.position = b.position
+		cr.size = b.size
+		cr.color = c_color
+		cr.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		calib_overlay.add_child(cr)
+
+	# 3 Formas Geométricas de Autoteste (Quadrado Esq 520,560 | Triângulo Topo 960,320 | Círculo Dir 1400,560)
+	calib_shapes_node = Node2D.new()
+	calib_overlay.add_child(calib_shapes_node)
+
+	# 1. Quadrado Ciano-Verde à esquerda (520, 560)
+	var sq = Polygon2D.new()
+	sq.color = Color(0.0, 1.0, 0.75, 1.0)
+	sq.polygon = PackedVector2Array([
+		Vector2(520 - 85, 560 - 85),
+		Vector2(520 + 85, 560 - 85),
+		Vector2(520 + 85, 560 + 85),
+		Vector2(520 - 85, 560 + 85)
+	])
+	calib_shapes_node.add_child(sq)
+
+	# 2. Triângulo Ciano no topo central (960, 320)
+	var tri = Polygon2D.new()
+	tri.color = Color(0.0, 0.95, 1.0, 1.0)
+	tri.polygon = PackedVector2Array([
+		Vector2(960, 320 - 95),
+		Vector2(960 + 95, 320 + 75),
+		Vector2(960 - 95, 320 + 75)
+	])
+	calib_shapes_node.add_child(tri)
+
+	# 3. Círculo Ciano-Azul à direita (1400, 560)
+	var circ = Polygon2D.new()
+	circ.color = Color(0.0, 0.88, 1.0, 1.0)
+	var c_pts = PackedVector2Array()
+	for i in range(24):
+		var a = (float(i) / 24.0) * TAU
+		c_pts.append(Vector2(1400, 560) + Vector2(cos(a), sin(a)) * 88.0)
+	circ.polygon = c_pts
+	calib_shapes_node.add_child(circ)
+
+	calib_status_label = Label.new()
+	calib_status_label.position = Vector2(360, 820)
+	calib_status_label.size = Vector2(1200, 90)
+	calib_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	calib_status_label.add_theme_font_size_override("font_size", 32)
+	calib_status_label.add_theme_color_override("font_color", Color(0.0, 1.0, 0.9, 1.0))
+	calib_status_label.text = "AUTOTESTE OPTICO: Verificando Projecao, Formas e Camera..."
+	calib_overlay.add_child(calib_status_label)
+
+	_selftest_banner = Label.new()
+	_selftest_banner.z_index = 95
+	_selftest_banner.position = Vector2(460, 26)
+	_selftest_banner.size = Vector2(1000, 48)
+	_selftest_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_selftest_banner.add_theme_font_size_override("font_size", 24)
+	_selftest_banner.add_theme_color_override("font_color", Color(0.0, 1.0, 0.65, 0.95))
+	_selftest_banner.visible = false
+	add_child(_selftest_banner)
+
+func run_startup_calibration() -> void:
+	is_calibrating = true
+	if calib_overlay:
+		calib_overlay.visible = true
+	if calib_shapes_node:
+		calib_shapes_node.visible = true
+	start_laser_tracker()
+
+	await get_tree().create_timer(8.5).timeout
+	if is_calibrating:
+		finish_calibration()
+
+func trigger_recalibration() -> void:
+	if is_calibrating:
+		return
+	is_calibrating = true
+	if calib_overlay:
+		calib_overlay.visible = true
+	if calib_shapes_node:
+		calib_shapes_node.visible = true
+	if calib_status_label:
+		calib_status_label.text = "RE-EXECUTANDO AUTOTESTE E AUTOFIX..."
+	await get_tree().create_timer(0.45).timeout
+	cmd_udp.put_packet("SELFTEST".to_utf8_buffer())
+	await get_tree().create_timer(4.5).timeout
+	if is_calibrating:
+		finish_calibration()
+
+func finish_calibration() -> void:
+	if not is_calibrating:
+		return
+	is_calibrating = false
+	if calib_overlay:
+		calib_overlay.visible = false
+	_on_calibration_finished()
+
+func start_laser_tracker() -> void:
+	# Se já houver uma instância anterior escutando na porta de controle, pede encerramento limpo via UDP
+	cmd_udp.put_packet("QUIT".to_utf8_buffer())
+	
+	var tracker_path = ProjectSettings.globalize_path("res://../tracker/laser_tracker.py")
+	if not FileAccess.file_exists(tracker_path):
+		tracker_path = "D:/projetos/bang_bang/tracker/laser_tracker.py"
+
+	if FileAccess.file_exists(tracker_path):
+		print("[BangBang BaseStage] Iniciando Rastreador de Laser: ", tracker_path)
+		tracker_pid = OS.create_process("python", [tracker_path])
+		if tracker_pid > 0:
+			print("[BangBang BaseStage] Rastreador iniciado com PID: ", tracker_pid)
+	else:
+		print("[BangBang BaseStage] Aviso: laser_tracker.py não encontrado em: ", tracker_path)
+
+func stop_laser_tracker() -> void:
+	cmd_udp.put_packet("QUIT".to_utf8_buffer())
+	if tracker_pid > 0:
+		OS.kill(tracker_pid)
+		tracker_pid = -1
+
+func exit_game() -> void:
+	stop_laser_tracker()
+	get_tree().quit()
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		exit_game()
+
+func _exit_tree() -> void:
+	udp.close()
+	stop_laser_tracker()
+
+func _process(delta: float) -> void:
+	# Envia PING de heartbeat a cada 2.5s para o watchdog do Python manter a câmera aberta apenas enquanto o jogo viver
+	_heartbeat_accum += delta
+	if _heartbeat_accum >= 2.5:
+		_heartbeat_accum = 0.0
+		cmd_udp.put_packet("PING".to_utf8_buffer())
+
+	while udp.get_available_packet_count() > 0:
+		var pkt = udp.get_packet().get_string_from_utf8().strip_edges()
+		if pkt.begins_with("STATUS:"):
+			if calib_status_label:
+				calib_status_label.text = pkt.substr(7)
+			continue
+		elif pkt == "SWAP_MONITOR":
+			print("[BangBang Autofix] Tracker solicitou troca automatica de monitor!")
+			cycle_monitor()
+			continue
+		elif pkt == "HIDE_SHAPES":
+			if calib_shapes_node:
+				calib_shapes_node.visible = false
+			continue
+		elif pkt.begins_with("SELFTEST_OK|"):
+			_apply_selftest_report(pkt)
+			continue
+		elif pkt == "CALIBRATED":
+			print("[BangBang BaseStage] Autoteste e calibracao concluidos!")
+			finish_calibration()
+			continue
+		if is_calibrating:
+			continue
+		var parts = pkt.split(",")
+		if parts.size() >= 2:
+			var sx = float(parts[0])
+			var sy = float(parts[1])
+			BaseTargetScript.last_shot_is_mouse = false
+			process_shot(Vector2(sx, sy))
+
+func _apply_selftest_report(pkt: String) -> void:
+	print("[BangBang Autoteste] ", pkt)
+	# Extrai latência medida para auto-ajustar compensação Miracast nos alvos
+	var fields = pkt.split("|")
+	var display_info: PackedStringArray = PackedStringArray()
+	for f in fields:
+		if f.begins_with("lat="):
+			var ms_val = int(f.replace("lat=", "").replace("ms", ""))
+			if ms_val >= 40 and ms_val <= 600:
+				BaseTargetScript.measured_latency_ms = ms_val
+			display_info.append("Feedback: " + f.substr(4))
+		elif f.begins_with("shapes="):
+			display_info.append("Formas: " + f.substr(7))
+		elif f.begins_with("thr="):
+			display_info.append("RuidoFix: " + f.substr(4))
+	if _selftest_banner:
+		_selftest_banner.text = "AUTOTESTE OK | " + " | ".join(display_info)
+		_selftest_banner.visible = true
+		_selftest_banner.modulate.a = 1.0
+		var tw = create_tween()
+		tw.tween_interval(4.5)
+		tw.tween_property(_selftest_banner, "modulate:a", 0.0, 0.6)
+		tw.tween_callback(func(): _selftest_banner.visible = false)
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed:
+		if event.keycode == KEY_ESCAPE:
+			exit_game()
+		elif event.keycode == KEY_F11 or event.keycode == KEY_F:
+			toggle_fullscreen()
+		elif event.keycode == KEY_M:
+			cycle_monitor()
+		elif event.keycode == KEY_C or event.keycode == KEY_T:
+			trigger_recalibration()
+	elif allow_mouse_debug and event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if not is_calibrating:
+			BaseTargetScript.last_shot_is_mouse = true
+			process_shot(get_viewport().get_mouse_position())
+
+func toggle_fullscreen() -> void:
+	if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	else:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+
+## Busca o alvo ativo mais próximo que foi atingido pelo disparo (considerando o histórico de latência Wi-Fi)
+func find_hit_target(container: Node, shot_pos: Vector2, tolerance_bonus: float = 0.0) -> Area2D:
+	if container == null:
+		return null
+	var hit_target: Area2D = null
+	var best_dist: float = 999999.0
+	for child in container.get_children():
+		if child is Area2D and child.get("is_active"):
+			if child.has_method("is_hit_by") and child.is_hit_by(shot_pos, tolerance_bonus):
+				var d = child.get_min_distance_to(shot_pos) if child.has_method("get_min_distance_to") else shot_pos.distance_to(child.global_position)
+				if d < best_dist:
+					best_dist = d
+					hit_target = child
+	return hit_target
+
+## Reproduz som de tiro imediatamente ao detectar o disparo do laser
+func play_shot_sound() -> void:
+	if not enable_shot_sound or _gunshot_stream == null:
+		return
+	var sfx = AudioStreamPlayer.new()
+	sfx.stream = _gunshot_stream
+	sfx.volume_db = 0.0
+	sfx.pitch_scale = randf_range(0.96, 1.04)
+	add_child(sfx)
+	sfx.finished.connect(sfx.queue_free)
+	sfx.play()
+
+## Flash ciano discreto (R=0) + som de tiro que dão feedback imediato ao detectar o laser
+func flash_screen_on_shot(fx_parent: Node) -> void:
+	play_shot_sound()
+	if not enable_shot_screen_flash or fx_parent == null:
+		return
+	var flash = ColorRect.new()
+	flash.position = Vector2.ZERO
+	flash.size = Vector2(1920, 1080)
+	flash.color = Color(0.0, 0.85, 1.0, 0.10)
+	flash.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	fx_parent.add_child(flash)
+	var t = create_tween()
+	t.tween_property(flash, "modulate:a", 0.0, 0.08)
+	t.tween_callback(flash.queue_free)
+
+## Cria desenho de furo de bala circulado por respingo tipo sangue por 300ms (~1% da tela)
+func spawn_shot_marker(fx_parent: Node, pos: Vector2, _hit_target: bool) -> void:
+	if fx_parent == null:
+		return
+	var marker = Node2D.new()
+	marker.position = pos
+	marker.z_index = 50
+	fx_parent.add_child(marker)
+
+	# Proporção de ~1% do tamanho da tela (em 1920x1080: diâmetro total ~24px -> raio base ~12px)
+	var vp_size: Vector2 = get_viewport_rect().size
+	var ref_span: float = (vp_size.x + vp_size.y) * 0.5
+	if ref_span <= 0.0:
+		ref_span = 1500.0
+	var outer_radius: float = maxf(8.0, ref_span * shot_marker_screen_ratio * 0.8) # ~12px de raio (~24px diâmetro)
+	var hole_radius: float = outer_radius * 0.36
+
+	# 1. Respingo irregular tipo sangue ao redor do furo (vermelho carmesim escuro, dentro do cooldown da câmera)
+	var blood_main = Polygon2D.new()
+	blood_main.color = Color(0.68, 0.04, 0.07, 0.94)
+	var splash_pts = PackedVector2Array()
+	var num_pts: int = 18
+	for i in range(num_pts):
+		var ang = (float(i) / float(num_pts)) * TAU
+		var r_jit = outer_radius * randf_range(0.68, 1.18)
+		splash_pts.append(Vector2(cos(ang), sin(ang)) * r_jit)
+	blood_main.polygon = splash_pts
+	marker.add_child(blood_main)
+
+	# 2. Gotículas satélites de sangue ao redor da borda
+	for d in range(5):
+		var drop = Polygon2D.new()
+		drop.color = Color(0.58, 0.02, 0.05, 0.90)
+		var drop_ang = randf_range(0.0, TAU)
+		var drop_dist = outer_radius * randf_range(0.95, 1.38)
+		var drop_r = outer_radius * randf_range(0.12, 0.22)
+		var center_d = Vector2(cos(drop_ang), sin(drop_ang)) * drop_dist
+		var d_pts = PackedVector2Array()
+		for k in range(8):
+			var ka = (float(k) / 8.0) * TAU
+			d_pts.append(center_d + Vector2(cos(ka), sin(ka)) * drop_r)
+		drop.polygon = d_pts
+		marker.add_child(drop)
+
+	# 3. Halo interno escuro de impacto/queimadura ao redor do furo
+	var rim = Polygon2D.new()
+	rim.color = Color(0.28, 0.02, 0.03, 0.96)
+	var rim_pts = PackedVector2Array()
+	for i in range(14):
+		var ang = (float(i) / 14.0) * TAU
+		var rr = hole_radius * randf_range(1.20, 1.55)
+		rim_pts.append(Vector2(cos(ang), sin(ang)) * rr)
+	rim.polygon = rim_pts
+	marker.add_child(rim)
+
+	# 4. Rachaduras finas saindo do furo de bala
+	for c_idx in range(4):
+		var crack = Line2D.new()
+		crack.width = 1.3
+		crack.default_color = Color(0.12, 0.01, 0.02, 0.9)
+		var ca = (float(c_idx) / 4.0) * TAU + randf_range(-0.35, 0.35)
+		crack.points = PackedVector2Array([
+			Vector2(cos(ca), sin(ca)) * (hole_radius * 0.8),
+			Vector2(cos(ca), sin(ca)) * (outer_radius * 0.92)
+		])
+		marker.add_child(crack)
+
+	# 5. Cavidade central preta do furo de bala
+	var hole = Polygon2D.new()
+	hole.color = Color(0.03, 0.03, 0.04, 1.0)
+	var hole_pts = PackedVector2Array()
+	for i in range(12):
+		var ang = (float(i) / 12.0) * TAU
+		var hr = hole_radius * randf_range(0.88, 1.08)
+		hole_pts.append(Vector2(cos(ang), sin(ang)) * hr)
+	hole.polygon = hole_pts
+	marker.add_child(hole)
+
+	# Permanece visível por exatos 300ms (0.30s) e remove imediatamente
+	await get_tree().create_timer(shot_marker_duration_sec).timeout
+	if is_instance_valid(marker):
+		marker.queue_free()

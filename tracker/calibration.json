@@ -1,0 +1,29 @@
+{
+  "camera_index": 2,
+  "camera_width": 1920,
+  "camera_height": 1080,
+  "screen_width": 1920,
+  "screen_height": 1080,
+  "quad_corners": [
+    [
+      745,
+      161
+    ],
+    [
+      1556,
+      137
+    ],
+    [
+      1607,
+      878
+    ],
+    [
+      740,
+      865
+    ]
+  ],
+  "detection_threshold": 39,
+  "min_spot_area": 1,
+  "max_spot_area": 350,
+  "cooldown_ms": 170
+}

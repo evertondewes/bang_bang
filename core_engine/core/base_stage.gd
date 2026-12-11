@@ -22,6 +22,9 @@ const CALIB_BG_COLOR: Color = Color(0.0, 0.0, 0.0, 1.0)
 @export var enable_shot_sound: bool = true
 @export var shot_marker_duration_sec: float = 0.30
 @export var shot_marker_screen_ratio: float = 0.0115 # Proporção +15% maior (~1.15% da tela)
+## Tela fixa (0-based) onde o jogo deve abrir. -1 = automático.
+## No Windows, "Tela 3" das Configurações de Vídeo equivale ao índice 2.
+@export var preferred_screen_index: int = -1
 
 var udp: PacketPeerUDP = PacketPeerUDP.new()
 var cmd_udp: PacketPeerUDP = PacketPeerUDP.new()
@@ -52,28 +55,83 @@ func _ready() -> void:
 	await move_window_to_preferred_screen()
 	run_startup_calibration()
 
-## Seleciona automaticamente o projetor (tela estendida secundária) se existir;
-## caso contrário, abre na tela principal do computador.
+## Seleciona a tela do projetor de forma determinística:
+## 1) `BANGBANG_SCREEN` / `--screen N` do launcher (numeração do Windows: "Tela N" = índice N-1);
+## 2) `preferred_screen_index` exportado no Inspetor (0-based);
+## 3) tela de abertura não primária (quando o engine já abriu no projetor);
+## 4) automático: primeira tela não primária (ou a primária se só houver uma).
 func move_window_to_preferred_screen() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
-	var screen_count = DisplayServer.get_screen_count()
-	var primary_screen = DisplayServer.get_primary_screen()
-	var target_screen = primary_screen
+	var screen_count: int = DisplayServer.get_screen_count()
+	var primary_screen: int = DisplayServer.get_primary_screen()
 
 	for i in range(screen_count):
-		print("[BangBang BaseStage] Tela ", i, ": pos=", DisplayServer.screen_get_position(i), " size=", DisplayServer.screen_get_size(i))
+		print("[BangBang BaseStage] Tela ", i, " (Windows ", i + 1, "): pos=", DisplayServer.screen_get_position(i),
+			" size=", DisplayServer.screen_get_size(i), " dpi=", DisplayServer.screen_get_dpi(i),
+			" hz=", DisplayServer.screen_get_refresh_rate(i))
 
-	if screen_count > 1:
-		for i in range(screen_count):
-			if i != primary_screen:
-				target_screen = i
-				break
-		print("[BangBang BaseStage] Tela estendida detectada (primária=", primary_screen, ")! Movendo jogo para o monitor/projetor índice ", target_screen)
-	else:
-		print("[BangBang BaseStage] Apenas 1 tela ativa. Abrindo no monitor principal índice ", target_screen)
-
+	var target_screen: int = resolve_target_screen(screen_count, primary_screen)
 	apply_fullscreen_on_screen(target_screen)
+
+	# Alguns drivers (principalmente em modo Duplicar/Estender) resetam a janela no primeiro frame.
+	await get_tree().process_frame
+	if DisplayServer.window_get_current_screen() != target_screen:
+		print("[BangBang BaseStage] Driver reposicionou a janela; reaplicando tela ", target_screen, " (Windows ", target_screen + 1, ")")
+		apply_fullscreen_on_screen(target_screen)
+
+func resolve_target_screen(screen_count: int, primary_screen: int) -> int:
+	var cli_screen: int = get_cli_screen_index()
+	if cli_screen >= 0:
+		if cli_screen < screen_count:
+			print("[BangBang BaseStage] Tela ", cli_screen + 1, " (índice ", cli_screen, ") solicitada no launcher.")
+			return cli_screen
+		printerr("[BangBang BaseStage] Tela ", cli_screen + 1, " solicitada, mas só há ", screen_count, " tela(s) ativa(s). Usando detecção automática.")
+
+	if preferred_screen_index >= 0 and preferred_screen_index < screen_count:
+		print("[BangBang BaseStage] preferred_screen_index=", preferred_screen_index, " (Windows ", preferred_screen_index + 1, ") definido no Inspetor.")
+		return preferred_screen_index
+
+	# Se o engine já abriu a janela numa tela não primária (ex.: --screen 3 no launcher), respeita.
+	var startup_screen: int = DisplayServer.window_get_current_screen()
+	if screen_count > 1 and startup_screen >= 0 and startup_screen < screen_count and startup_screen != primary_screen:
+		print("[BangBang BaseStage] Mantendo a tela de abertura ", startup_screen, " (Windows ", startup_screen + 1, ") escolhida pelo Windows/launcher.")
+		return startup_screen
+
+	if screen_count <= 1:
+		print("[BangBang BaseStage] Apenas 1 tela ativa. Abrindo no monitor principal índice ", primary_screen)
+		return primary_screen
+
+	for i in range(screen_count):
+		if i != primary_screen:
+			print("[BangBang BaseStage] Tela estendida detectada; usando primeira não primária índice ", i, " (Windows ", i + 1, ").")
+			print("[BangBang BaseStage] Se o projetor for outra tela, use --screen N / BANGBANG_SCREEN=N ou a tecla M.")
+			return i
+	return primary_screen
+
+## Tela escolhida pelo launcher, em numeração do Windows ("Tela 3" = 3; internamente 0-based).
+## Fontes aceitas, nesta ordem: variável de ambiente BANGBANG_SCREEN, argumentos do usuário
+## (`godot ... -- --screen 3`) e argumentos do engine (`--screen 3`, quando visíveis).
+func get_cli_screen_index() -> int:
+	var raw_env: String = OS.get_environment("BANGBANG_SCREEN").strip_edges()
+	if raw_env.is_valid_int():
+		return int(raw_env) - 1
+
+	var arg_lists: Array = [OS.get_cmdline_user_args(), OS.get_cmdline_args()]
+	for args in arg_lists:
+		for i in range(args.size()):
+			var arg: String = args[i]
+			var raw: String = ""
+			if arg == "--screen" and i + 1 < args.size():
+				raw = args[i + 1]
+			elif arg.begins_with("--screen="):
+				raw = arg.substr(9)
+			if raw != "":
+				if not raw.is_valid_int():
+					printerr("[BangBang BaseStage] Valor inválido para --screen/BANGBANG_SCREEN: ", raw)
+					return -1
+				return int(raw) - 1
+	return -1
 
 func apply_fullscreen_on_screen(screen_idx: int) -> void:
 	if screen_idx < 0 or screen_idx >= DisplayServer.get_screen_count():
@@ -94,7 +152,7 @@ func cycle_monitor() -> void:
 	if count <= 1:
 		return
 	var next_screen = (DisplayServer.window_get_current_screen() + 1) % count
-	print("[BangBang BaseStage] Alternando jogo para tela índice ", next_screen)
+	print("[BangBang BaseStage] Alternando jogo para tela índice ", next_screen, " (Windows ", next_screen + 1, ")")
 	apply_fullscreen_on_screen(next_screen)
 
 ## Sobrescrever nos jogos filhos para inicialização própria

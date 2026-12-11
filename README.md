@@ -113,8 +113,11 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
     * `"QUIT"`: Encerra o daemon Python imediatamente de forma limpa (sem usar `taskkill`, evitando erro de console `0x800700e8`).
 
 ### 4.5. Gerenciamento de Telas (Second Screen Only vs Extend)
-* O usuário utiliza o projetor Miracast (`Win + K` $\rightarrow$ `Projector-9783`) frequentemente no modo **"Second screen only"** (*Apenas segunda tela*, onde o Windows reporta apenas 1 monitor ativo `1920x1080`, que já é o projetor) ou no modo **"Extend"** (2 monitores ativos).
-* `BaseStage.move_window_to_preferred_screen()` detecta ambos os cenários automaticamente: se houver `> 1` tela, posiciona a janela *Borderless Windowed* ocupando toda a tela secundária; se houver `1` tela, ocupa a tela ativa (`0`). A tecla **`M`** alterna manualmente de monitor.
+* O usuário utiliza o projetor Miracast (`Win + K` $\rightarrow$ `Projector-9783`) frequentemente no modo **"Second screen only"** (*Apenas segunda tela*, onde o Windows reporta apenas 1 monitor ativo `1920x1080`, que já é o projetor) ou no modo **"Extend"** (2 ou mais monitores ativos).
+* `BaseStage` escolhe a tela nesta ordem: **`BANGBANG_SCREEN` do launcher** (numeração do Windows, 1-based: `3` = "Tela 3" = índice `2` do Godot) $\rightarrow$ **`preferred_screen_index`** exportado no Inspetor $\rightarrow$ tela de abertura não primária $\rightarrow$ automático (primeira tela não primária).
+* Com 3 telas ativas, o modo automático abriria na *Tela 2*; por isso os launchers definem `BANGBANG_SCREEN=3` antes de chamar o Godot. Se a numeração mudar no Windows, edite esse único número no `.bat`.
+* Observação: o Godot consome `--screen` e o remove de `OS.get_cmdline_args()` (e loga erro quando o índice excede a quantidade de telas ativas, como no modo "Apenas segunda tela"); por isso a variável de ambiente é a fonte de verdade. `-- --screen N` também é aceito.
+* A tecla **`M`** alterna manualmente de monitor durante a partida; **`F`/`F11`** alterna janela/tela cheia.
 
 ### 4.6. Compensação de Latência Miracast nos Alvos (`BaseTarget`)
 * Como o espelhamento Wi-Fi Miracast tem `~350 ms` de atraso entre o Godot desenhar um quadro e a luz chegar à parede/câmera, um alvo em movimento no Godot já andou para frente quando o jogador atira na imagem projetada na parede.

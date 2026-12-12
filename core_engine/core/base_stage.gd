@@ -74,7 +74,7 @@ func move_window_to_preferred_screen() -> void:
 	# O Miracast pode levar vários segundos para virar uma "tela" no Windows.
 	var waited: float = 0.0
 	var next_log: int = 0
-	while requested >= 0 and DisplayServer.get_screen_count() <= requested and waited < timeout:
+	while requested >= 0 and DisplayServer.get_screen_count() <= requested and not _has_projector_candidate() and waited < timeout:
 		if int(waited) >= next_log:
 			print("[BangBang BaseStage] Aguardando Tela ", requested + 1, " aparecer... (", int(waited), "s de ", int(timeout), "s) | ativas: ", DisplayServer.get_screen_count())
 			next_log += 2
@@ -125,17 +125,21 @@ static func pick_screen_index(sizes: Array, primary: int, requested: int, overri
 	if override >= 0 and override < count:
 		return override
 
+	# Candidato a projetor: qualquer tela não primária "de verdade" (>= 800x600).
 	var candidate: int = -1
 	for i in range(count):
 		if i == primary:
 			continue
 		var sz: Vector2i = sizes[i]
-		if sz.x >= 1280 and sz.y >= 720:
+		if sz.x >= 800 and sz.y >= 600:
 			candidate = i
 
 	if requested >= 0 and requested < count:
 		var rsz: Vector2i = sizes[requested]
-		var suspicious: bool = requested == primary or rsz.x < 1280 or rsz.y < 720
+		# Tela 1 (índice 0) é sempre respeitada quando pedida de propósito.
+		var suspicious: bool = false
+		if requested > 0:
+			suspicious = requested == primary or rsz.x < 800 or rsz.y < 600
 		if not suspicious:
 			return requested
 		if candidate >= 0:
@@ -145,6 +149,18 @@ static func pick_screen_index(sizes: Array, primary: int, requested: int, overri
 	if candidate >= 0:
 		return candidate
 	return 0
+
+## Existe alguma tela não primária plausível como projetor (Miracast pode vir em 1024x768)?
+func _has_projector_candidate() -> bool:
+	var count: int = DisplayServer.get_screen_count()
+	var primary: int = DisplayServer.get_primary_screen()
+	for i in range(count):
+		if i == primary:
+			continue
+		var sz: Vector2i = DisplayServer.screen_get_size(i)
+		if sz.x >= 800 and sz.y >= 600:
+			return true
+	return false
 
 func get_screen_wait_timeout() -> float:
 	var raw: String = OS.get_environment("BANGBANG_SCREEN_WAIT").strip_edges()
@@ -193,18 +209,22 @@ func get_requested_screen_index() -> int:
 
 	return DEFAULT_SCREEN_NUMBER - 1
 
-## Chamado quando o tracker pede SWAP_MONITOR: volta para a tela preferida, nunca para outra.
+## Chamado quando o tracker pede SWAP_MONITOR: volta para a tela ideal calculada, nunca para outra.
 func ensure_preferred_screen() -> void:
 	var count: int = DisplayServer.get_screen_count()
-	var requested: int = get_requested_screen_index()
-	if requested < 0 or requested >= count:
-		print("[BangBang BaseStage] SWAP_MONITOR ignorado: Tela ", requested + 1, " não está ativa.")
+	if count <= 0:
 		return
-	if DisplayServer.window_get_current_screen() == requested:
-		print("[BangBang BaseStage] SWAP_MONITOR ignorado: já estamos na Tela ", requested + 1, ".")
+	var sizes: Array = []
+	for i in range(count):
+		sizes.append(DisplayServer.screen_get_size(i))
+	var desired: int = pick_screen_index(sizes, DisplayServer.get_primary_screen(), get_requested_screen_index(), _screen_override)
+	if desired < 0 or desired >= count:
 		return
-	print("[BangBang BaseStage] SWAP_MONITOR: voltando para a Tela ", requested + 1, " (índice ", requested, ").")
-	apply_fullscreen_on_screen(requested)
+	if DisplayServer.window_get_current_screen() == desired:
+		print("[BangBang BaseStage] SWAP_MONITOR ignorado: já estamos na tela ideal (", desired, ").")
+		return
+	print("[BangBang BaseStage] SWAP_MONITOR: voltando para a tela ideal (índice ", desired, ").")
+	apply_fullscreen_on_screen(desired)
 
 func apply_fullscreen_on_screen(screen_idx: int) -> void:
 	if screen_idx < 0 or screen_idx >= DisplayServer.get_screen_count():

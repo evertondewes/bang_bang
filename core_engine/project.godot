@@ -9,7 +9,6 @@ config_version=5
 config/name="BangBang Engine"
 run/main_scene="res://stages/stage_test_blue.tscn"
 config/features=PackedStringArray("4.7", "GL Compatibility")
-config/icon="res://icon.svg"
 
 [display]
 

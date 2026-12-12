@@ -42,6 +42,8 @@ var _heartbeat_accum: float = 0.0
 var _selftest_banner: Label = null
 var _screen_override: int = -1
 var _screen_watch_accum: float = 0.0
+var _last_screen_count: int = -1
+var _screens_ready: bool = false
 
 func _ready() -> void:
 	randomize()
@@ -95,6 +97,8 @@ func move_window_to_preferred_screen() -> void:
 	if DisplayServer.window_get_current_screen() != target_screen:
 		print("[BangBang BaseStage] Driver reposicionou a janela; reaplicando tela ", target_screen, " (Windows ", target_screen + 1, ")")
 		apply_fullscreen_on_screen(target_screen)
+	_last_screen_count = DisplayServer.get_screen_count()
+	_screens_ready = true
 
 func resolve_target_screen(screen_count: int) -> int:
 	var sizes: Array = []
@@ -225,16 +229,29 @@ func cycle_monitor() -> void:
 	print("[BangBang BaseStage] Alternando jogo para tela índice ", next_screen, " (Windows ", next_screen + 1, ")")
 	apply_fullscreen_on_screen(next_screen)
 
-## Watchdog: reafirma a tela preferida a cada 1s (drivers/Miracast às vezes
-## devolvem a janela ao monitor principal sozinhos). Respeita a escolha manual (M).
+## Watchdog: quando o layout de telas muda (ex.: projetor Miracast conecta depois do
+## boot), recalcula a tela ideal e move a janela para ela. Respeita a escolha manual (M).
 func keep_window_on_preferred_screen() -> void:
-	var count: int = DisplayServer.get_screen_count()
-	var requested: int = get_requested_screen_index()
-	if requested < 0 or requested >= count:
+	if not _screens_ready:
 		return
-	if DisplayServer.window_get_current_screen() != requested:
-		print("[BangBang BaseStage] Janela saiu da Tela ", requested + 1, "; reposicionando...")
-		apply_fullscreen_on_screen(requested)
+	var count: int = DisplayServer.get_screen_count()
+	if count == _last_screen_count:
+		return
+	_last_screen_count = count
+
+	var sizes: Array = []
+	for i in range(count):
+		sizes.append(DisplayServer.screen_get_size(i))
+	var primary: int = DisplayServer.get_primary_screen()
+	var requested: int = get_requested_screen_index()
+	var desired: int = pick_screen_index(sizes, primary, requested, _screen_override)
+	if desired < 0 or desired >= count:
+		return
+	if DisplayServer.window_get_current_screen() != desired:
+		print("[BangBang BaseStage] Layout de telas mudou (", count, " ativa(s)); movendo para o índice ", desired, " (Windows ", desired + 1, ").")
+		apply_fullscreen_on_screen(desired)
+	else:
+		print("[BangBang BaseStage] Layout de telas mudou (", count, " ativa(s)); já estamos na tela ideal (", desired, ").")
 
 ## Sobrescrever nos jogos filhos para inicialização própria
 func _on_stage_ready() -> void:

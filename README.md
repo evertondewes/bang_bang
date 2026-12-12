@@ -124,12 +124,21 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
 * Com 3 telas ativas, escolha determinística: Tela 3. Se a numeração mudar no Windows, edite `BANGBANG_SCREEN=3` no `.bat`.
 * Observação: o Godot consome `--screen` e o remove de `OS.get_cmdline_args()` (e loga `out of bounds` quando o índice excede a quantidade de telas ativas, como no modo "Apenas segunda tela"); por isso a variável de ambiente é a fonte de verdade.
 * A tecla **`M`** alterna manualmente de monitor durante a partida; **`F`/`F11`** alterna janela/tela cheia.
-* A tecla **`M`** alterna manualmente de monitor durante a partida; **`F`/`F11`** alterna janela/tela cheia.
 
 ### 4.6. Compensação de Latência Miracast nos Alvos (`BaseTarget`)
 * Como o espelhamento Wi-Fi Miracast tem `~350 ms` de atraso entre o Godot desenhar um quadro e a luz chegar à parede/câmera, um alvo em movimento no Godot já andou para frente quando o jogador atira na imagem projetada na parede.
 * `BaseTarget` grava `position_history` e recebe `BaseTarget.measured_latency_ms` medido ao vivo no autoteste.
 * Ao validar um impacto (`is_hit_by`), `BaseTarget` compara o tiro contra a faixa temporal **`[50% .. 100%]` da latência medida** (onde o alvo realmente estava desenhado na parede no instante do disparo), evitando tanto erros por atraso quanto "hitboxes fantasmas" adiantadas na frente do alvo.
+
+### 4.7. Detecção Sub-pixel do Laser (Excesso Vermelho + Salto Seletivo R−G)
+* `LaserTracker.compute_pair_delta()` combina duas medidas complementares do pulso de 650 nm entre dois quadros:
+  * `red_excess_delta = pure_red(t) − pure_red(t−1)` — ótimo no escuro/ambiente controlado;
+  * `selective_red_jump = ΔR − ΔG`, habilitado **apenas** nos pixels com dominância real de vermelho (`pure_red ≥ 10` ou `R ≥ 205`) — capta o laser mesmo sobre **vídeo FMV claro**, onde a cena inteira muda e o excesso vermelho puro sozinho não separa o pulso do movimento.
+* Delta final: `max(red_excess_delta, gated_jump, min(ΔR, pure_red))`.
+* O portão de dominância é o que mantém a regra $R \le G$ segura: sobre conteúdo FMV que respeita a paleta, o salto seletivo é zerado (medido em cena clara `R=200/G=190`: delta máx. **10**, contra piso de threshold **22** → nenhum falso positivo).
+* Validado com quadros sintéticos: um spot de `3x3 px` com `R=240, G=B=35` é detectado em `(100.5, 120.5)` para um spot real em `(100, 120)` — erro sub-pixel < 1 px, `score=1030`.
+* `compute_pure_red()` passou a devolver também `g_clean`, e `detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pure_red, ...)` carrega os três canais entre pares de quadros.
+* **Origem:** desenvolvido no projeto *Mad Dog McCree* (FMV claro em tela cheia) e portado de volta para a engine em 2026-12-12.
 
 ---
 

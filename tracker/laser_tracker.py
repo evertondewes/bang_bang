@@ -242,7 +242,7 @@ class LaserTracker:
         return float(cam_pt[0][0][0]), float(cam_pt[0][0][1])
 
     def compute_pure_red(self, frame):
-        """Extrai excesso vermelho suavizado levemente (3x3) para esmagar granulação ISO de 1 pixel sem apagar o laser."""
+        """Extrai canais suavizados levemente (3x3) para esmagar granulação ISO de 1 pixel sem apagar o laser."""
         b, g, r = cv2.split(frame)
         # Suavização leve 3x3 reduz o ruído térmico ISO pela metade preservando o pico do laser
         r_clean = cv2.GaussianBlur(r, (3, 3), 0.6)
@@ -250,7 +250,19 @@ class LaserTracker:
         b_clean = cv2.GaussianBlur(b, (3, 3), 0.6)
         bg_ref = cv2.max(g_clean, cv2.multiply(b_clean, 0.5))
         pure_red = cv2.subtract(r_clean, bg_ref)
-        return r, r_clean, pure_red
+        return r, r_clean, g_clean, pure_red
+
+    def compute_pair_delta(self, prev_r_clean, prev_g_clean, prev_pure_red, r_clean, g_clean, pure_red):
+        """Calcula o pulso temporal do laser 650nm combinando o excesso vermelho puro com o salto seletivo R-G
+        (nos pixels onde R superou G), garantindo sensibilidade máxima tanto no escuro quanto sobre vídeo FMV claro!"""
+        red_excess_delta = cv2.subtract(pure_red, prev_pure_red)
+        raw_r_delta = cv2.subtract(r_clean, prev_r_clean)
+        raw_g_delta = cv2.subtract(g_clean, prev_g_clean)
+        selective_red_jump = cv2.subtract(raw_r_delta, raw_g_delta)
+        # Só habilita o salto seletivo onde o pixel atingiu dominância real de vermelho (impossível no vídeo FMV R<=G)
+        red_dom_mask = ((pure_red >= 10) | (r_clean >= 205)).astype(np.uint8) * 255
+        gated_jump = cv2.bitwise_and(selective_red_jump, red_dom_mask)
+        return cv2.max(red_excess_delta, cv2.max(gated_jump, cv2.min(raw_r_delta, pure_red)))
 
     def measure_and_autofix_noise_floor(self, cap, num_pairs=6):
         """[AUTOFIX 3] Mede o ruído quadro-a-quadro real da câmera e ajusta o threshold acima do piso térmico."""
@@ -259,17 +271,17 @@ class LaserTracker:
         ret, prev_f = cap.read()
         if not ret or prev_f is None:
             return
-        _, _, prev_pr = self.compute_pure_red(prev_f)
+        _, prev_rc, prev_gc, prev_pr = self.compute_pure_red(prev_f)
 
         for _ in range(num_pairs):
             ret, cur_f = cap.read()
             if not ret or cur_f is None:
                 continue
-            _, _, cur_pr = self.compute_pure_red(cur_f)
-            delta = cv2.subtract(cur_pr, prev_pr)
+            _, cur_rc, cur_gc, cur_pr = self.compute_pure_red(cur_f)
+            delta = self.compute_pair_delta(prev_rc, prev_gc, prev_pr, cur_rc, cur_gc, cur_pr)
             p999_list.append(float(np.percentile(delta, 99.98)))
             max_list.append(float(delta.max()))
-            prev_pr = cur_pr
+            prev_rc, prev_gc, prev_pr = cur_rc, cur_gc, cur_pr
 
         if max_list:
             self.noise_floor_p999 = float(np.median(p999_list))
@@ -393,13 +405,11 @@ class LaserTracker:
 
         return True, matched_shapes, avg_err, peak_val
 
-    def detect_laser_in_pair(self, prev_r_raw, prev_pure_red, frame, current_time):
+    def detect_laser_in_pair(self, prev_r_clean, prev_g_clean, prev_pure_red, frame, current_time):
         """Executa o detector sub-pixel em um par de quadros e retorna (cx, cy, sx, sy, score) ou None."""
-        raw_r, r_clean, pure_red = self.compute_pure_red(frame)
+        raw_r, r_clean, g_clean, pure_red = self.compute_pure_red(frame)
 
-        red_excess_delta = cv2.subtract(pure_red, prev_pure_red)
-        raw_r_delta = cv2.subtract(r_clean, prev_r_raw)
-        laser_delta = cv2.max(red_excess_delta, cv2.min(raw_r_delta, pure_red))
+        laser_delta = self.compute_pair_delta(prev_r_clean, prev_g_clean, prev_pure_red, r_clean, g_clean, pure_red)
         laser_delta = cv2.bitwise_and(laser_delta, self.mask)
 
         if self._recent_impacts:
@@ -412,7 +422,7 @@ class LaserTracker:
         # jamais bloqueando por granulação ISO do sensor!
         active_px = int(np.count_nonzero(laser_delta > thresh_val))
         if active_px == 0 or active_px > 3500:
-            return None, r_clean, pure_red
+            return None, r_clean, g_clean, pure_red
 
         _, thresh = cv2.threshold(laser_delta, thresh_val, 255, cv2.THRESH_BINARY)
         kernel = np.ones((3, 3), np.uint8)
@@ -424,7 +434,7 @@ class LaserTracker:
 
         # Se houver muitos pequenos grãos por oscilação da câmera, avalia apenas os 12 maiores/mais fortes
         if len(contours) > 25:
-            return None, r_clean, pure_red
+            return None, r_clean, g_clean, pure_red
 
         for c in contours:
             x, y, w, h = cv2.boundingRect(c)
@@ -472,9 +482,9 @@ class LaserTracker:
         if best_sub_spot is not None:
             cx, cy = best_sub_spot
             sx, sy = self.map_to_screen(cx, cy)
-            return (cx, cy, sx, sy, best_score), r_clean, pure_red
+            return (cx, cy, sx, sy, best_score), r_clean, g_clean, pure_red
 
-        return None, r_clean, pure_red
+        return None, r_clean, g_clean, pure_red
 
     def run_synthetic_laser_selftest(self, base_frame):
         """Injeta um feixe de laser vermelho 650nm realista no meio do frame real da câmera e mede o erro sub-pixel."""
@@ -484,12 +494,12 @@ class LaserTracker:
         if not (10 <= icx < base_frame.shape[1] - 10 and 10 <= icy < base_frame.shape[0] - 10):
             return False, 999.0
 
-        _, prev_r_clean, prev_pr = self.compute_pure_red(base_frame)
+        _, prev_r_clean, prev_g_clean, prev_pr = self.compute_pure_red(base_frame)
         synth_frame = base_frame.copy()
         # Simula ponto de laser distante (núcleo 3x3 vermelho brilhante R=240, G=35, B=35)
         cv2.circle(synth_frame, (icx, icy), 2, (35, 35, 240), -1)
 
-        res, _, _ = self.detect_laser_in_pair(prev_r_clean, prev_pr, synth_frame, time.time())
+        res, _, _, _ = self.detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pr, synth_frame, time.time())
         if res is None:
             return False, 999.0
         _, _, det_sx, det_sy, _ = res
@@ -649,6 +659,7 @@ class LaserTracker:
         self.execute_startup_selftest(cap)
 
         prev_r_clean = None
+        prev_g_clean = None
         prev_pure_red = None
         last_shot_time = 0.0
         last_heartbeat = time.time()
@@ -679,6 +690,7 @@ class LaserTracker:
                         self.execute_startup_selftest(cap)
                         ignore_until = time.time() + 0.5
                         prev_r_clean = None
+                        prev_g_clean = None
                         prev_pure_red = None
             except BlockingIOError:
                 pass
@@ -697,8 +709,8 @@ class LaserTracker:
             current_time = time.time()
             detected_shot = None
 
-            if prev_r_clean is not None and prev_pure_red is not None and current_time >= ignore_until:
-                res, r_clean, pure_red = self.detect_laser_in_pair(prev_r_clean, prev_pure_red, frame, current_time)
+            if prev_r_clean is not None and prev_g_clean is not None and prev_pure_red is not None and current_time >= ignore_until:
+                res, r_clean, g_clean, pure_red = self.detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pure_red, frame, current_time)
                 if res is not None and (current_time - last_shot_time) > cooldown:
                     cx, cy, sx, sy, best_score = res
                     last_shot_time = current_time
@@ -720,9 +732,10 @@ class LaserTracker:
                     except Exception:
                         pass
             else:
-                _, r_clean, pure_red = self.compute_pure_red(frame)
+                _, r_clean, g_clean, pure_red = self.compute_pure_red(frame)
 
             prev_r_clean = r_clean
+            prev_g_clean = g_clean
             prev_pure_red = pure_red
 
             if show_debug:

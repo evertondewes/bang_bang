@@ -1,6 +1,6 @@
 # ATUALIZAR — BangBang Engine (base para outros projetos)
 
-**Última atualização:** 2026-12-11 · commit `5dbfa02`
+**Última atualização:** 2026-12-12 · `tracker/laser_tracker.py` (detector sub-pixel R−G, portado do *Mad Dog McCree*)
 Para projetos que usam este repositório como base. Leia antes de copiar/mergear o núcleo.
 
 ## 1. Arquivos que mudaram
@@ -50,3 +50,21 @@ Para projetos que usam este repositório como base. Leia antes de copiar/mergear
 - Mudar a janela de tela/tamanho **depois** da calibração invalida a homografia; recalibre com `T`.
 - `calibration.json` é estado de runtime (câmera, threshold e cantos); não use como configuração fixa.
 - Projetor em `1024x768` funciona, mas 1920x1080 deixa a moldura o dobro da espessura e a imagem sem anamorfismo.
+
+## 6. Atualização 2026-12-12 — detector sub-pixel R−G
+
+**Arquivo:** `tracker/laser_tracker.py` · **portado do projeto *Mad Dog McCree*** (que roda FMV claro em tela cheia, onde o excesso vermelho puro sozinho não separa o laser do movimento da cena).
+
+O que muda no comportamento da detecção do **tiro** (não da calibração):
+
+- `compute_pure_red()` agora devolve `(r, r_clean, g_clean, pure_red)` — inclui o canal verde suavizado.
+- **Novo** `compute_pair_delta(prev_r_clean, prev_g_clean, prev_pure_red, r_clean, g_clean, pure_red)`:
+  - `red_excess_delta = pure_red(t) − pure_red(t−1)` (como antes);
+  - `selective_red_jump = ΔR − ΔG`, habilitado **só** onde há dominância real de vermelho (`pure_red ≥ 10` ou `R ≥ 205`);
+  - delta final `max(red_excess_delta, gated_jump, min(ΔR, pure_red))`.
+- **Assinatura alterada:** `detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pure_red, frame, current_time)` — devolve `(res, r_clean, g_clean, pure_red)`.
+- `measure_and_autofix_noise_floor()`, `run_synthetic_laser_selftest()` e o laço de `run()` carregam `g_clean` entre pares de quadros.
+
+**Se você sobrescreveu** `detect_laser_in_pair` ou `compute_pure_red` em um projeto derivado, precisa portar a nova assinatura — senão quebra em tempo de execução.
+
+**Validação feita aqui:** spot sintético `3x3` com `R=240` detectado em `(100.5, 120.5)` para um spot em `(100, 120)` (erro < 1 px, `score=1030`); cena clara `R=200/G=190` gera delta máx. `10`, abaixo do piso de threshold `22` — sem falso positivo sobre FMV que respeita $R \le G$.

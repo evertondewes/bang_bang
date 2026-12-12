@@ -115,6 +115,9 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
 ### 4.5. Gerenciamento de Telas (Second Screen Only vs Extend)
 * O usuário utiliza o projetor Miracast (`Win + K` $\rightarrow$ `Projector-9783`) frequentemente no modo **"Second screen only"** (*Apenas segunda tela*, onde o Windows reporta apenas 1 monitor ativo `1920x1080`, que já é o projetor) ou no modo **"Extend"** (2 ou mais monitores ativos).
 * `BaseStage` escolhe a tela nesta ordem: **`BANGBANG_SCREEN` (env)** $\rightarrow$ **`preferred_screen_index` (Inspetor)** $\rightarrow$ **`-- --screen N`** $\rightarrow$ **padrão Tela 3** (numeração do Windows, 1-based: `3` = índice `2` no Godot). Se a Tela 3 não estiver ativa, cai para a **Tela 1** (índice `0`) — e o jogo nunca "pula" para o monitor do notebook durante a calibração.
+* Como o Miracast demora a virar "tela" no Windows, o jogo espera até **`BANGBANG_SCREEN_WAIT`** segundos (padrão `12`) pela tela pedida antes de decidir; se o projetor conectar depois, o watchdog leva a janela até ele.
+* Se o índice pedido existir mas for suspeito (primária ou < 720p), a engine usa o **projetor provável** (tela não primária `>= 1280x720`) e só então a Tela 1. Isso cobre o caso em que a numeração do Windows não bate com o índice do Godot.
+* Diagnóstico: `%APPDATA%\Godot\app_userdata\BangBang Engine\display.log` registra telas, resoluções e escolha a cada boot.
 * `SWAP_MONITOR` vindo do tracker apenas **confirma/retorna** a janela para a tela preferida quando ela ainda está ativa; se já estiver nela, é ignorado. Um *watchdog* de 1s reafirma a tela preferida caso driver/Miracast devolvam a janela ao monitor principal.
 * O tracker espera até **4.5s** pelo primeiro quadro iluminado do projetor antes de julgar a calibração (o Miracast demora a acender), em vez de desistir no escuro.
 * Com 3 telas ativas, escolha determinística: Tela 3. Se a numeração mudar no Windows, edite `BANGBANG_SCREEN=3` no `.bat`.

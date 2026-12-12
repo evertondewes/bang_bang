@@ -66,6 +66,19 @@ func _ready() -> void:
 func move_window_to_preferred_screen() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
+	var requested: int = get_requested_screen_index()
+	var timeout: float = get_screen_wait_timeout()
+
+	# O Miracast pode levar vários segundos para virar uma "tela" no Windows.
+	var waited: float = 0.0
+	var next_log: int = 0
+	while requested >= 0 and DisplayServer.get_screen_count() <= requested and waited < timeout:
+		if int(waited) >= next_log:
+			print("[BangBang BaseStage] Aguardando Tela ", requested + 1, " aparecer... (", int(waited), "s de ", int(timeout), "s) | ativas: ", DisplayServer.get_screen_count())
+			next_log += 2
+		await get_tree().create_timer(0.25).timeout
+		waited += 0.25
+
 	var screen_count: int = DisplayServer.get_screen_count()
 
 	for i in range(screen_count):
@@ -74,6 +87,7 @@ func move_window_to_preferred_screen() -> void:
 			" hz=", DisplayServer.screen_get_refresh_rate(i))
 
 	var target_screen: int = resolve_target_screen(screen_count)
+	_screen_log("escolhida=" + str(target_screen) + " pedida=" + str(requested) + " telas=" + str(screen_count))
 	apply_fullscreen_on_screen(target_screen)
 
 	# Alguns drivers (principalmente em modo Duplicar/Estender) resetam a janela no primeiro frame.
@@ -83,13 +97,68 @@ func move_window_to_preferred_screen() -> void:
 		apply_fullscreen_on_screen(target_screen)
 
 func resolve_target_screen(screen_count: int) -> int:
+	var sizes: Array = []
+	for i in range(screen_count):
+		sizes.append(DisplayServer.screen_get_size(i))
+	var primary: int = DisplayServer.get_primary_screen()
 	var requested: int = get_requested_screen_index()
-	if requested >= 0 and requested < screen_count:
-		print("[BangBang BaseStage] Usando Tela ", requested + 1, " (índice ", requested, ") de ", screen_count, " ativa(s).")
+	var chosen: int = pick_screen_index(sizes, primary, requested, _screen_override)
+	if chosen != requested:
+		printerr("[BangBang BaseStage] Tela ", requested + 1, " indisponível/suspeita (", screen_count, " ativa(s)); usando índice ", chosen, " ", sizes[chosen] if chosen < sizes.size() else "")
+	else:
+		print("[BangBang BaseStage] Usando Tela ", chosen + 1, " (índice ", chosen, ") de ", screen_count, " ativa(s).")
+	return chosen
+
+## Decisão pura (testável): qual índice de tela usar.
+## sizes = resoluções da DisplayServer; primary = índice primário; requested = pedido (0-based);
+## override = escolha manual via M (-1 = nenhuma).
+## Regra: respeita o pedido se ele existir e não for suspeito (primária ou < 720p);
+## caso contrário usa o "projetor provável" (não primária e >= 720p) e, por fim, a Tela 1.
+static func pick_screen_index(sizes: Array, primary: int, requested: int, override: int = -1) -> int:
+	var count: int = sizes.size()
+	if count <= 0:
+		return 0
+	if override >= 0 and override < count:
+		return override
+
+	var candidate: int = -1
+	for i in range(count):
+		if i == primary:
+			continue
+		var sz: Vector2i = sizes[i]
+		if sz.x >= 1280 and sz.y >= 720:
+			candidate = i
+
+	if requested >= 0 and requested < count:
+		var rsz: Vector2i = sizes[requested]
+		var suspicious: bool = requested == primary or rsz.x < 1280 or rsz.y < 720
+		if not suspicious:
+			return requested
+		if candidate >= 0:
+			return candidate
 		return requested
-	# Fallback definitivo: Tela 3 não existe -> Tela 1 (índice 0).
-	printerr("[BangBang BaseStage] Tela ", requested + 1, " indisponível (", screen_count, " tela(s) ativa(s)). Caindo para a Tela 1.")
+
+	if candidate >= 0:
+		return candidate
 	return 0
+
+func get_screen_wait_timeout() -> float:
+	var raw: String = OS.get_environment("BANGBANG_SCREEN_WAIT").strip_edges()
+	if raw.is_valid_float():
+		return clampf(float(raw), 0.0, 60.0)
+	return 12.0
+
+func _screen_log(tag: String) -> void:
+	var f := FileAccess.open("user://display.log", FileAccess.READ_WRITE)
+	if f == null:
+		f = FileAccess.open("user://display.log", FileAccess.WRITE)
+	if f == null:
+		return
+	f.seek_end()
+	f.store_line(Time.get_datetime_string_from_system() + " | " + tag)
+	for i in range(DisplayServer.get_screen_count()):
+		f.store_line("   tela " + str(i) + " pos=" + str(DisplayServer.screen_get_position(i)) + " size=" + str(DisplayServer.screen_get_size(i)))
+	f.close()
 
 ## Tela pedida, em numeração do Windows (1-based; devolve 0-based).
 ## Ordem: BANGBANG_SCREEN (env) > preferred_screen_index (Inspetor) > `-- --screen N` > Tela 3 padrão.

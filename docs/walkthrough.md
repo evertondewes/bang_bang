@@ -46,3 +46,23 @@ Resultados medidos automaticamente pelo `selftest_report.json` durante a partida
 * **`M`:** Alterna manualmente o monitor/projetor.
 * **`F` ou `F11`:** Alterna tela cheia / janela.
 * **`ESC`:** Encerra o jogo e libera a câmera USB imediatamente.
+
+---
+
+## 4. Registro: Projetor e Seleção de Tela (validado em campo)
+
+**Data:** 2026-12-11 23:19 — *"A tela foi para a correta."*
+
+O "número da tela" do Windows **não** corresponde ao índice do Godot. Enumeração real do hardware:
+
+| Dispositivo | Driver | Papel | Resolução |
+| :--- | :--- | :--- | :--- |
+| `\\.\DISPLAY5` — `GSM5BDF` | NVIDIA RTX 3050 Ti | Monitor LG (primária) | 1920x1080 |
+| `\\.\DISPLAY7` — `Default_Monitor` | **Miracast display port driver V3** | **Projetor HY320** | 1024x768 |
+| `\\.\DISPLAY1..4` — `BOE08B3` | Intel UHD | Notebook (inativo/desligado) | — |
+
+Consequência: com o projetor conectado existem apenas **2 telas ativas** (índice 0 = monitor, índice 1 = projetor). A "Tela 3" das Configurações não existe como índice; o `BaseStage` resolve pelo **projetor provável** (não primária ≥ 800x600) e o jogo abre no projetor sem espera.
+
+- Se o projetor demorar a aparecer como tela, a engine aguarda até `BANGBANG_SCREEN_WAIT` (12 s) e o watchdog reposiciona quando o layout muda.
+- Recomendação: ajustar a resolução da tela do projetor (hoje `1024x768`) para `1920x1080` nas Configurações de Vídeo do Windows, para imagem mais nítida.
+- Diagnóstico de cada boot: `%APPDATA%\Godot\app_userdata\BangBang Engine\display.log`.

@@ -299,11 +299,14 @@ class LaserTracker:
         blur = cv2.GaussianBlur(highpass, (5, 5), 0)
 
         peak_val = float(blur.max())
-        if peak_val < 42.0:
+        if peak_val < 26.0:
             return False, 0, 999.0, peak_val
 
-        dyn_thresh = max(36, int(peak_val * 0.38))
+        dyn_thresh = max(18, int(peak_val * 0.25))
         _, binary = cv2.threshold(blur, dyn_thresh, 255, cv2.THRESH_BINARY)
+        # Fecha quebras da moldura fina causadas por exposição baixa/vinheta, para que
+        # ela volte a ser um contorno fechado único em vez de vários segmentos soltos.
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
 
         contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
@@ -512,7 +515,9 @@ class LaserTracker:
             ret, f = cap.read()
             if ret and f is not None:
                 frame = f
-                if f.mean() > 8.0 and f.max() > 80:
+                # Basta haver luz projetada (a moldura ciano tem picos > 120); o
+                # fundo de calibração é preto, então exigir brilho médio nunca dava certo.
+                if f.max() > 120:
                     break
             time.sleep(0.03)
 

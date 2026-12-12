@@ -66,3 +66,13 @@ Consequência: com o projetor conectado existem apenas **2 telas ativas** (índi
 - Se o projetor demorar a aparecer como tela, a engine aguarda até `BANGBANG_SCREEN_WAIT` (12 s) e o watchdog reposiciona quando o layout muda.
 - Recomendação: ajustar a resolução da tela do projetor (hoje `1024x768`) para `1920x1080` nas Configurações de Vídeo do Windows, para imagem mais nítida.
 - Diagnóstico de cada boot: `%APPDATA%\Godot\app_userdata\BangBang Engine\display.log`.
+
+### 4.1. Correção de mira (2026-12-11 23:25)
+
+Sintoma: laser com deslocamento. Causa: com o projetor em `1024x768` e a câmera em exposição baixa, a moldura ciano chegava **fragmentada**; o detector exigia contorno fechado com limiar `36`, reprovava todos os quadros e o tracker continuava usando a homografia antiga (mira deslocada). O autoteste também passou a durar mais que o overlay de `8,5 s` e era escondido no meio.
+
+Correções:
+- Detecção: limiar dinâmico `max(18, 0,25 * pico)` + fechamento morfológico `9x9` (a moldura volta a ser um contorno único).
+- Espera pelo projetor: basta `max(frame) > 120` (o fundo de calibração é preto; exigir brilho médio nunca satisfazia).
+- O overlay agora **permanece até `CALIBRATED`** (limite de 20 s) em vez de 8,5 s fixos.
+- Validação: `calib=OK | shapes=3/3 | erro 9,3 px | latência 357 ms | autoteste 2,3 s`.

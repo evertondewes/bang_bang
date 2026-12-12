@@ -397,8 +397,14 @@ func run_startup_calibration() -> void:
 		calib_shapes_node.visible = true
 	start_laser_tracker()
 
-	await get_tree().create_timer(8.5).timeout
+	# Mantém o padrão na parede até o tracker confirmar (CALIBRATED), em vez de
+	# escondê-lo no meio do autoteste (Miracast + câmera podem levar >10s).
+	await wait_until_calibrated(20.0)
 	if is_calibrating:
+		printerr("[BangBang BaseStage] Autoteste não confirmou em 20s; liberando o jogo com a calibração anterior.")
+		if calib_status_label:
+			calib_status_label.text = "AUTOTESTE NAO CONFIRMADO - pressione T para recalibrar"
+		await get_tree().create_timer(2.0).timeout
 		finish_calibration()
 
 func trigger_recalibration() -> void:
@@ -413,9 +419,16 @@ func trigger_recalibration() -> void:
 		calib_status_label.text = "RE-EXECUTANDO AUTOTESTE E AUTOFIX..."
 	await get_tree().create_timer(0.45).timeout
 	cmd_udp.put_packet("SELFTEST".to_utf8_buffer())
-	await get_tree().create_timer(4.5).timeout
+	await wait_until_calibrated(25.0)
 	if is_calibrating:
 		finish_calibration()
+
+## Aguarda o CALIBRATED do tracker, com limite de segurança.
+func wait_until_calibrated(timeout_sec: float) -> void:
+	var waited: float = 0.0
+	while is_calibrating and waited < timeout_sec:
+		await get_tree().create_timer(0.25).timeout
+		waited += 0.25
 
 func finish_calibration() -> void:
 	if not is_calibrating:

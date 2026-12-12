@@ -29,7 +29,7 @@ Resultados medidos automaticamente pelo `selftest_report.json` durante a partida
 
 ### B. Autoteste Inicial Otimizado + Autofix (`tracker/laser_tracker.py` & `core/base_stage.gd`)
 * **Moldura + 3 Formas Geométricas:** Verifica presença da projeção, calibra perspectiva homográfica e confirma leitura espacial das 3 formas internas.
-* **Autofix de Monitor (`SWAP_MONITOR`):** Caso a projeção não apareça na parede, solicita a troca de tela ao Godot (`BaseStage.cycle_monitor()`). O launcher já inicia na "Tela 3" do Windows (`BANGBANG_SCREEN=3` + `--screen 3`); a tecla `M` alterna manualmente.
+* **Autofix de Monitor (`SWAP_MONITOR`):** Caso a projeção não apareça na parede, o pedido de troca só **retorna** a janela para a tela preferida (Tela 3 padrão, com fallback para a Tela 1); nunca move o jogo para o monitor do notebook. A tecla `M` alterna manualmente.
 * **Autofix de Ruído (`Adaptive Noise Gate`):** Ajusta `detection_threshold` acima do ruído ISO/térmico medido ao vivo e aplica suavização Gaussiana leve (`3x3`, $\sigma = 0.6$).
 * **Autofix de Latência Wi-Fi:** Ajusta dinamicamente `BaseTarget.measured_latency_ms` conforme o atraso óptico real medido no Miracast.
 

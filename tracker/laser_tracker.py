@@ -505,7 +505,10 @@ class LaserTracker:
         self.send_udp("STATUS:Estabilizando camera XWF-1080P e medindo piso de ruido...")
 
         frame = None
-        for _ in range(25):
+        # Espera até 4.5s pelo primeiro quadro iluminado do projetor (Miracast pode
+        # demorar a acender a tela). Evita desistir e pedir SWAP_MONITOR no escuro.
+        bright_deadline = time.time() + 4.5
+        while time.time() < bright_deadline:
             ret, f = cap.read()
             if ret and f is not None:
                 frame = f
@@ -522,7 +525,7 @@ class LaserTracker:
         swapped_monitor = False
 
         # Tenta ler moldura + formas (com Autofix de troca de monitor se o jogo abriu na tela errada)
-        for attempt in range(8):
+        for attempt in range(12):
             ret, f = cap.read()
             if not ret or f is None:
                 time.sleep(0.08)
@@ -539,8 +542,8 @@ class LaserTracker:
                 shapes_found = max(shapes_found, n_shapes)
                 shape_err = min(shape_err, s_err)
 
-            # Se após 3 leituras nenhum padrão ciano forte apareceu na parede, pede ao Godot para trocar de monitor!
-            if attempt == 3 and not calib_ok and not swapped_monitor:
+            # Só pede troca após ~7 leituras (dá tempo ao Miracast acender).
+            if attempt == 7 and not calib_ok and not swapped_monitor:
                 print("[AUTOFIX DISPLAY] Padrao nao visto na parede! Solicitando SWAP_MONITOR ao Godot...")
                 self.send_udp("SWAP_MONITOR")
                 swapped_monitor = True

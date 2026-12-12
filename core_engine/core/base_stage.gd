@@ -40,6 +40,8 @@ var corner_frame_layer: Node2D = null
 var _gunshot_stream: AudioStream = null
 var _heartbeat_accum: float = 0.0
 var _selftest_banner: Label = null
+var _screen_override: int = -1
+var _screen_watch_accum: float = 0.0
 
 func _ready() -> void:
 	randomize()
@@ -92,6 +94,9 @@ func resolve_target_screen(screen_count: int) -> int:
 ## Tela pedida, em numeração do Windows (1-based; devolve 0-based).
 ## Ordem: BANGBANG_SCREEN (env) > preferred_screen_index (Inspetor) > `-- --screen N` > Tela 3 padrão.
 func get_requested_screen_index() -> int:
+	if _screen_override >= 0:
+		return _screen_override
+
 	var raw_env: String = OS.get_environment("BANGBANG_SCREEN").strip_edges()
 	if raw_env.is_valid_int():
 		return int(raw_env) - 1
@@ -147,8 +152,20 @@ func cycle_monitor() -> void:
 	if count <= 1:
 		return
 	var next_screen = (DisplayServer.window_get_current_screen() + 1) % count
+	_screen_override = next_screen
 	print("[BangBang BaseStage] Alternando jogo para tela índice ", next_screen, " (Windows ", next_screen + 1, ")")
 	apply_fullscreen_on_screen(next_screen)
+
+## Watchdog: reafirma a tela preferida a cada 1s (drivers/Miracast às vezes
+## devolvem a janela ao monitor principal sozinhos). Respeita a escolha manual (M).
+func keep_window_on_preferred_screen() -> void:
+	var count: int = DisplayServer.get_screen_count()
+	var requested: int = get_requested_screen_index()
+	if requested < 0 or requested >= count:
+		return
+	if DisplayServer.window_get_current_screen() != requested:
+		print("[BangBang BaseStage] Janela saiu da Tela ", requested + 1, "; reposicionando...")
+		apply_fullscreen_on_screen(requested)
 
 ## Sobrescrever nos jogos filhos para inicialização própria
 func _on_stage_ready() -> void:
@@ -342,6 +359,11 @@ func _process(delta: float) -> void:
 	if _heartbeat_accum >= 2.5:
 		_heartbeat_accum = 0.0
 		cmd_udp.put_packet("PING".to_utf8_buffer())
+
+	_screen_watch_accum += delta
+	if _screen_watch_accum >= 1.0:
+		_screen_watch_accum = 0.0
+		keep_window_on_preferred_screen()
 
 	while udp.get_available_packet_count() > 0:
 		var pkt = udp.get_packet().get_string_from_utf8().strip_edges()

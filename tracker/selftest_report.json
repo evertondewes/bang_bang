@@ -1,34 +1,34 @@
 {
-  "timestamp": "2026-12-10 01:50:34",
-  "camera_index": 2,
+  "timestamp": "2026-12-11 23:37:20",
+  "camera_index": 0,
   "quad_corners": [
     [
-      745,
-      161
+      787,
+      359
     ],
     [
-      1556,
-      137
+      1603,
+      280
     ],
     [
-      1607,
-      878
+      1728,
+      1066
     ],
     [
-      740,
-      865
+      801,
+      1079
     ]
   ],
   "projection_frame_detected": true,
   "shapes_detected_count": 3,
-  "shapes_alignment_error_px": 7.7,
-  "feedback_latency_ms": 351,
-  "recommended_history_window_ms": 351,
-  "noise_floor_p999": 20.0,
-  "noise_peak": 34.0,
-  "autofix_threshold": 39,
+  "shapes_alignment_error_px": 9.1,
+  "feedback_latency_ms": 359,
+  "recommended_history_window_ms": 359,
+  "noise_floor_p999": 1.0,
+  "noise_peak": 2.0,
+  "autofix_threshold": 22,
   "autofix_swapped_monitor": false,
   "synthetic_laser_ok": true,
-  "synthetic_laser_error_px": 0.79,
-  "selftest_duration_ms": 2261
+  "synthetic_laser_error_px": 0.66,
+  "selftest_duration_ms": 2287
 }

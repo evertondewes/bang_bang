@@ -3,7 +3,7 @@ import time
 
 def main():
     import sys
-    sys.path.insert(0, r"D:\projetos\bang_bang\tracker")
+    sys.path.insert(0, r"D:\projetos\Engine_BangBang\tracker")
     from laser_tracker import find_xwf_camera_index
     camera_index, cap = find_xwf_camera_index(2, 1920, 1080)
     

@@ -1,6 +1,6 @@
 # ATUALIZAR — BangBang Engine (base para outros projetos)
 
-**Última atualização:** 2026-12-12 · `tracker/laser_tracker.py` (detector sub-pixel R−G, portado do *Mad Dog McCree*)
+**Última atualização:** 2026-12-19 · Linux/V4L2, detecção em alvos claros e independência de resolução (sincronizado do *Mad Dog II*)
 Para projetos que usam este repositório como base. Leia antes de copiar/mergear o núcleo.
 
 ## 1. Arquivos que mudaram
@@ -68,3 +68,50 @@ O que muda no comportamento da detecção do **tiro** (não da calibração):
 **Se você sobrescreveu** `detect_laser_in_pair` ou `compute_pure_red` em um projeto derivado, precisa portar a nova assinatura — senão quebra em tempo de execução.
 
 **Validação feita aqui:** spot sintético `3x3` com `R=240` detectado em `(100.5, 120.5)` para um spot em `(100, 120)` (erro < 1 px, `score=1030`); cena clara `R=200/G=190` gera delta máx. `10`, abaixo do piso de threshold `22` — sem falso positivo sobre FMV que respeita $R \le G$.
+
+## 7. Atualização 2026-12-19 — Linux V4L2/Wayland, alvos claros e resiliência
+
+**Origem:** repositório `evertondewes/MadDogII`, commit de código `7625ed4c55313d01bb7427c270b9fd4121be1ae6` e handoff `ENGINE_HANDOFF_LINUX_LASER.md` (commit `9b55bff`). Só foram incorporadas as melhorias genéricas de `base_stage.gd`, `laser_tracker.py` e `calibrate.py`; nenhuma lógica, cena, asset ou script `.sh` específico do jogo veio junto.
+
+### Arquivos alterados nesta atualização
+
+- `core_engine/core/base_stage.gd`
+- `tracker/laser_tracker.py`
+- `tracker/calibrate.py`
+- `README.md` e este `ATUALIZAR.md`
+
+### 1. `BaseStage` — Linux, flags de execução e fallback de mouse
+
+- Fora do Windows, o tracker é iniciado com `python3` e o fallback de caminho `D:/projetos/Engine_BangBang/...` não é mais aplicado.
+- `get_screen_wait_timeout()` retorna `0.0` fora do Windows (salvo `BANGBANG_SCREEN_WAIT` definido); `get_requested_screen_index()` retorna `-1` (automático) fora do Windows quando não há `BANGBANG_SCREEN`, `preferred_screen_index` ou `--screen`, priorizando tela externa e caindo para tela única/espelhada.
+- `apply_fullscreen_on_screen()` mantém o fluxo DirectShow/Windows e, no Linux (Wayland/X11), sai de fullscreen, move a janela para o monitor alvo quando necessário e só então aplica fullscreen.
+- Novas flags: `-- --mouse` / `BANGBANG_MOUSE=1` (ativa `allow_mouse_debug` e pula a calibração) e `-- --windowed` (não move para tela cheia).
+- Novo pacote UDP `"NO_CAMERA"`: ativa `allow_mouse_debug`, mostra `"SEM CAMERA — MODO MOUSE ATIVADO"` no banner e libera o jogo via `finish_calibration()`.
+- Assinaturas dos hooks (`_on_stage_ready`, `_on_calibration_finished`, `process_shot`, `find_hit_target`, etc.) não mudaram.
+
+### 2. `laser_tracker.py` — V4L2 automático, resolução variável e laser em superfície clara
+
+- **Câmera Linux:** `_list_linux_v4l2_candidates()` enumera `/sys/class/video4linux/video*`, descarta IR/virtual/OBS e prioriza `XWF-1080P`/VID `1bcf`, depois USB externa, depois integrada. `_open_linux_v4l2_capture()` usa `CAP_V4L2`, `MJPG` e `CAP_PROP_AUTO_EXPOSURE = 3`. `auto_discover_linux_camera()` testa os candidatos com a moldura e as 3 formas do autoteste e escolhe o melhor; `run()` usa esse caminho fora do Windows.
+- **Windows preservado:** `find_xwf_camera_index()` mantém DirectShow e `CAP_PROP_EXPOSURE = -4` somente no Windows; `dshow_devices` passou a ser importado apenas dentro desse caminho, para não quebrar o import no Linux.
+- **Sem câmera:** envia `STATUS:ERRO - Nenhuma camera encontrada!` e `"NO_CAMERA"` antes de retornar.
+- **Independência de resolução:** `is_valid_screen_quad(corners, frame_w=1920, frame_h=1080)` usa frações reais do frame (`20%..92%` da largura e `25%..95%` da altura). A área de contorno passou a `4%..85%` da área do frame, com até 5 candidatos; foi removido o recorte fixo `highpass[:, :520] = 0`. Se a câmera entregar resolução diferente da configuração, `run()` reescala os cantos proporcionalmente, atualiza `camera_width`/`camera_height`, reconstrói a máscara e salva. A ROI de feedback usa o tamanho efetivo do frame.
+- **Máscara:** `update_matrix()` dilata a máscara em 6 px (`kernel 13×13`); `detect_laser_in_pair()` se protege contra formato divergente e reconstrói a máscara. O `map_to_screen()` continua aplicando clamp à tela.
+- **Ruído:** `measure_and_autofix_noise_floor()` mede somente dentro da máscara, usa a **mediana dos picos** em vez de `max()` e calibra `adaptive_threshold` em `20..34` (antes `22..44`).
+- **Superfície branca/clara:** `compute_pair_delta()` ganhou o pulso seletivo amplificado em 2× quando `r_clean ≥ 235`, `raw_r_delta ≥ 7` e `pure_red ≥ 6`; `detect_laser_in_pair()` ganhou o ramo `bright_ok` (`local_bg_r ≥ 200`, `peak_r ≥ 242`, `peak_pure_red ≥ 6`, `pure_prominence ≥ 6`, `spatial_prominence ≥ 6`, `peak_delta ≥ max(16, 0.65 × threshold)`).
+- **Preservado da base:** os limiares do ramo normal continuam os mais rigorosos desta engine (`peak_pure_red ≥ 18` ou `peak_r ≥ 210`, `pure_prominence ≥ 16`, `spatial_prominence ≥ 20`, `peak_r ≥ 48`), assim como os `DEFAULT_VALID_CORNERS` medidos aqui, a latência de fallback de `250 ms` e a interface `--gui`.
+
+### 3. `calibrate.py`
+
+- Verifica `cap is None or not cap.isOpened()` antes de entrar no loop de captura e retorna com mensagem clara se nenhuma câmera abrir, em vez de falhar dentro do loop.
+
+### O que ficou de fora de propósito
+
+- `core_engine/stages/stage_mad_dog2.gd`, `tracker/run_autotests.py`, `iniciar_mad_dog2*.sh`, `iniciar_rastreador.sh`, `calibrar_cantos.sh` (específicos do jogo e seus caminhos/fluxos de dublagem/hitbox).
+- `test_mode` (`--autotest`) e o fallback de áudio `assets/original_sounds/shot.wav` do filho não foram adicionados à base.
+
+### Validação executada nesta base
+
+- `python -B` — parsing AST de `laser_tracker.py`, `calibrate.py`, `dshow_devices.py` e `view_camera.py`: OK.
+- `godot --headless --path core_engine --check-only --script res://core/base_stage.gd`: exit `0`.
+- Testes sintéticos do tracker: quadrilátero válido em `640x480` e `1920x1080`, margem de 6 px da máscara, pulso branco ampliado de `15` para `30` e detectado, spot `3x3` em fundo escuro detectado, piso de ruído com pico outlier `94` resultando em mediana `10` e threshold `20`, e roteamento Linux sem importar DirectShow: todos OK.
+- Não houve teste físico com câmera/projetor real em Linux nesta execução; a validação de campo continua sendo a do Windows/Miracast já documentada.

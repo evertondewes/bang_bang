@@ -88,7 +88,7 @@ def order_points(pts):
     return rect.astype(int).tolist()
 
 
-def is_valid_screen_quad(corners):
+def is_valid_screen_quad(corners, frame_w=1920, frame_h=1080):
     """Garante que o quadrilátero detectado é a tela projetada real (e não a parede inteira ou metade da tela)."""
     if not corners or len(corners) != 4:
         return False
@@ -97,23 +97,107 @@ def is_valid_screen_quad(corners):
     bot_w = br[0] - bl[0]
     left_h = bl[1] - tl[1]
     right_h = br[1] - tr[1]
-    # Largura típica da projeção na XWF-1080P: ~750..1350px (rejeita >1550px que seria a foto inteira 1920px!)
-    if not (520 <= top_w <= 1550 and 520 <= bot_w <= 1550):
+    min_w = int(frame_w * 0.20)
+    max_w = int(frame_w * 0.92)
+    min_h = int(frame_h * 0.25)
+    max_h = int(frame_h * 0.95)
+    if not (min_w <= top_w <= max_w and min_w <= bot_w <= max_w):
         return False
-    # Altura típica: ~400..960px (rejeita >=1030px que seria a borda total do sensor 1080p!)
-    if not (380 <= left_h <= 1010 and 380 <= right_h <= 1010):
+    if not (min_h <= left_h <= max_h and min_h <= right_h <= max_h):
         return False
     if min(top_w, bot_w) / float(max(top_w, bot_w)) < 0.65:
         return False
     return True
 
 
-from dshow_devices import resolve_xwf_dshow_index
+def _configure_v4l2_exposure(cap):
+    """Mantem exposicao automatica V4L2 (evita tela preta em webcams de notebook com range diferente)."""
+    try:
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)  # V4L2 Aperture Priority (Auto)
+        for _ in range(5):
+            cap.read()
+    except Exception:
+        pass
+
+
+def _list_linux_v4l2_candidates(preferred_idx=0):
+    """Lista dispositivos V4L2 fisicos (priorizando XWF-1080P / USB externa sobre camera integrada)."""
+    import glob
+
+    v4l_dirs = glob.glob("/sys/class/video4linux/video*")
+    v4l_dirs.sort(key=lambda p: int(os.path.basename(p).replace("video", "")) if os.path.basename(p).replace("video", "").isdigit() else 999)
+
+    xwf = []
+    usb_ext = []
+    integrated = []
+    for d in v4l_dirs:
+        base = os.path.basename(d)
+        idx_str = base.replace("video", "")
+        if not idx_str.isdigit():
+            continue
+        idx = int(idx_str)
+        name = ""
+        uevent = ""
+        try:
+            with open(os.path.join(d, "name"), "r", encoding="utf-8", errors="ignore") as f:
+                name = f.read().strip()
+        except Exception:
+            pass
+        try:
+            with open(os.path.join(d, "device", "uevent"), "r", encoding="utf-8", errors="ignore") as f:
+                uevent = f.read().lower()
+        except Exception:
+            pass
+
+        lname = name.lower()
+        if "ir camera" in lname or "virtual" in lname or "obs" in lname:
+            continue
+        if "xwf-1080p" in lname or "1bcf" in uevent:
+            xwf.append((idx, name))
+        elif "integrated" in lname or "hp hd camera" in lname or "laptop" in lname or "built-in" in lname:
+            integrated.append((idx, name))
+        else:
+            usb_ext.append((idx, name))
+
+    ordered = xwf + usb_ext + integrated
+    if not ordered and preferred_idx is not None:
+        ordered = [(preferred_idx, f"video{preferred_idx}")]
+    return ordered
+
+
+def _open_linux_v4l2_capture(idx, req_w=1920, req_h=1080):
+    cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
+    if not cap.isOpened():
+        cap.release()
+        return None
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, req_w)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, req_h)
+    ret, frame = cap.read()
+    if ret and frame is not None:
+        return cap
+    cap.release()
+    return None
+
+
+def _find_linux_v4l2_camera(preferred_idx=0, req_w=1920, req_h=1080):
+    """Localiza a primeira camera V4L2 valida no Linux."""
+    for idx, name in _list_linux_v4l2_candidates(preferred_idx):
+        cap = _open_linux_v4l2_capture(idx, req_w, req_h)
+        if cap is not None:
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            print(f"[AUTOFIX CAMERA V4L2] '{name}' aberta no /dev/video{idx} ({w}x{h})")
+            return idx, cap
+    return preferred_idx, None
 
 
 def find_xwf_camera_index(preferred_idx=2, req_w=1920, req_h=1080):
-    """[AUTOFIX 2] Consulta diretamente a tabela COM do DirectShow pelo nome/VID ('XWF-1080P' / 'vid_1bcf')
-    e abre SOMENTE essa porta USB, sem jamais tocar na câmera virtual do celular (Phone Link) ou OBS!"""
+    """[AUTOFIX 2] Localiza e abre a camera XWF-1080P (DirectShow no Windows, V4L2 no Linux)."""
+    if not sys.platform.startswith("win"):
+        return _find_linux_v4l2_camera(preferred_idx, req_w, req_h)
+
+    from dshow_devices import resolve_xwf_dshow_index
     exact_idx, exact_name, all_devs = resolve_xwf_dshow_index("XWF-1080P", "vid_1bcf")
     if exact_idx is not None:
         cap = cv2.VideoCapture(exact_idx, cv2.CAP_DSHOW)
@@ -192,7 +276,7 @@ class LaserTracker:
         if os.path.exists(self.config_path):
             with open(self.config_path, "r", encoding="utf-8") as f:
                 self.config = json.load(f)
-            if not is_valid_screen_quad(self.config.get("quad_corners")):
+            if not is_valid_screen_quad(self.config.get("quad_corners"), self.config.get("camera_width", 1920), self.config.get("camera_height", 1080)):
                 print("[AUTOFIX CONFIG] Substituindo quad_corners invalido pelos cantos reais da parede.")
                 self.config["quad_corners"] = DEFAULT_VALID_CORNERS
                 self.save_config()
@@ -217,6 +301,9 @@ class LaserTracker:
         self.inv_matrix = cv2.getPerspectiveTransform(dst, src)
         self.mask = np.zeros((self.config["camera_height"], self.config["camera_width"]), dtype=np.uint8)
         cv2.fillPoly(self.mask, [self.screen_poly], 255)
+        # Margem de 6px na máscara para não cortar tiros colados nas bordas da projeção.
+        # O clamp de map_to_screen() mantem a coordenada dentro de [0..screen_width-1, 0..screen_height-1].
+        self.mask = cv2.dilate(self.mask, np.ones((13, 13), np.uint8), iterations=1)
 
     def send_udp(self, text):
         try:
@@ -262,7 +349,14 @@ class LaserTracker:
         # Só habilita o salto seletivo onde o pixel atingiu dominância real de vermelho (impossível no vídeo FMV R<=G)
         red_dom_mask = ((pure_red >= 10) | (r_clean >= 205)).astype(np.uint8) * 255
         gated_jump = cv2.bitwise_and(selective_red_jump, red_dom_mask)
-        return cv2.max(red_excess_delta, cv2.max(gated_jump, cv2.min(raw_r_delta, pure_red)))
+        base_delta = cv2.max(red_excess_delta, cv2.max(gated_jump, cv2.min(raw_r_delta, pure_red)))
+        # Em superfícies brancas/claras saturadas pela projeção, R já está perto de 255 e o salto
+        # absoluto é comprimido. Se R atingiu saturação (>=235) com ganho seletivo de vermelho
+        # sobre G/B, amplifica o pulso em 2x para vencer o threshold.
+        bright_sat_mask = ((r_clean >= 235) & (raw_r_delta >= 7) & (pure_red >= 6)).astype(np.uint8) * 255
+        bright_pulse = cv2.bitwise_and(cv2.max(red_excess_delta, selective_red_jump), bright_sat_mask)
+        bright_boost = cv2.multiply(bright_pulse, 2)
+        return cv2.max(base_delta, bright_boost)
 
     def measure_and_autofix_noise_floor(self, cap, num_pairs=6):
         """[AUTOFIX 3] Mede o ruído quadro-a-quadro real da câmera e ajusta o threshold acima do piso térmico."""
@@ -279,19 +373,22 @@ class LaserTracker:
                 continue
             _, cur_rc, cur_gc, cur_pr = self.compute_pure_red(cur_f)
             delta = self.compute_pair_delta(prev_rc, prev_gc, prev_pr, cur_rc, cur_gc, cur_pr)
+            if self.mask is not None and self.mask.shape == delta.shape:
+                delta = cv2.bitwise_and(delta, self.mask)
             p999_list.append(float(np.percentile(delta, 99.98)))
             max_list.append(float(delta.max()))
             prev_rc, prev_gc, prev_pr = cur_rc, cur_gc, cur_pr
 
         if max_list:
             self.noise_floor_p999 = float(np.median(p999_list))
-            self.noise_max_observed = float(max(max_list))
-            # Coloca o limiar com margem segura acima do ruído térmico observado (entre 22 e 44)
-            optimal_thresh = int(max(22.0, min(44.0, max(self.noise_floor_p999 + 10.0, self.noise_max_observed + 5.0))))
+            # Usa mediana dos picos para que um único frame de ajuste de exposição
+            # não trave o adaptive_threshold no teto e cegue alvos claros/brancos.
+            self.noise_max_observed = float(np.median(max_list))
+            optimal_thresh = int(max(20.0, min(34.0, max(self.noise_floor_p999 + 8.0, self.noise_max_observed + 4.0))))
             self.adaptive_threshold = optimal_thresh
             self.config["detection_threshold"] = optimal_thresh
             self.save_config()
-            print(f"[AUTOFIX NOISE] P99.98={self.noise_floor_p999:.1f} | PicoRuido={self.noise_max_observed:.1f} -> Threshold calibrado={optimal_thresh}")
+            print(f"[AUTOFIX NOISE] P99.98={self.noise_floor_p999:.1f} | MedianaPico={self.noise_max_observed:.1f} -> Threshold calibrado={optimal_thresh}")
 
     def detect_frame_and_shapes(self, frame):
         """
@@ -307,7 +404,6 @@ class LaserTracker:
         cyan_sig = cv2.subtract(cv2.max(b, g), cv2.multiply(r, 0.5))
         wall_bg = cv2.blur(cyan_sig, (91, 91))
         highpass = cv2.subtract(cyan_sig, wall_bg)
-        highpass[:, :520] = 0
         blur = cv2.GaussianBlur(highpass, (5, 5), 0)
 
         peak_val = float(blur.max())
@@ -327,15 +423,19 @@ class LaserTracker:
         contours = sorted(contours, key=cv2.contourArea, reverse=True)
         detected_corners = None
 
-        for c in contours[:3]:
+        frame_area = float(frame.shape[0] * frame.shape[1])
+        min_area = frame_area * 0.04
+        max_area = frame_area * 0.85
+
+        for c in contours[:5]:
             area = cv2.contourArea(c)
-            if 150000 <= area <= 1350000:
+            if min_area <= area <= max_area:
                 hull = cv2.convexHull(c)
                 for eps in [0.015, 0.02, 0.03, 0.04, 0.05]:
                     approx = cv2.approxPolyDP(hull, eps * cv2.arcLength(hull, True), True)
                     if len(approx) == 4:
                         cand = order_points(approx.reshape(4, 2))
-                        if is_valid_screen_quad(cand):
+                        if is_valid_screen_quad(cand, frame.shape[1], frame.shape[0]):
                             detected_corners = cand
                             break
             if detected_corners:
@@ -410,6 +510,9 @@ class LaserTracker:
         raw_r, r_clean, g_clean, pure_red = self.compute_pure_red(frame)
 
         laser_delta = self.compute_pair_delta(prev_r_clean, prev_g_clean, prev_pure_red, r_clean, g_clean, pure_red)
+        if self.mask is None or self.mask.shape != laser_delta.shape:
+            self.config["camera_height"], self.config["camera_width"] = laser_delta.shape[:2]
+            self.update_matrix()
         laser_delta = cv2.bitwise_and(laser_delta, self.mask)
 
         if self._recent_impacts:
@@ -463,7 +566,21 @@ class LaserTracker:
             spatial_prominence = peak_r - local_bg_r
             pure_prominence = peak_pure_red - local_bg_pure
 
-            if (peak_pure_red >= 18 or peak_r >= 210) and pure_prominence >= 16 and spatial_prominence >= 20 and peak_r >= 48:
+            is_bright_surface = (local_bg_r >= 200.0 and peak_r >= 242)
+            normal_ok = (
+                (peak_pure_red >= 18 or peak_r >= 210)
+                and pure_prominence >= 16
+                and spatial_prominence >= 20
+                and peak_r >= 48
+            )
+            bright_ok = (
+                is_bright_surface
+                and peak_pure_red >= 6
+                and pure_prominence >= 6
+                and spatial_prominence >= 6
+                and peak_delta >= max(16, int(thresh_val * 0.65))
+            )
+            if normal_ok or bright_ok:
                 score = int(peak_delta * 2 + peak_pure_red * 2 + max(0.0, spatial_prominence))
                 if score > best_score:
                     best_score = score
@@ -569,9 +686,9 @@ class LaserTracker:
         # Fase 3: Medição de Feedback em malha fechada (pede ao Godot para apagar as 3 formas e mede a queda óptica)
         feedback_ms = -1
         if frame is not None:
-            # Mede brilho inicial na região da forma central (960, 320) na câmera
             cx_top, cy_top = self.map_screen_to_camera(960, 320)
-            ix, iy = int(np.clip(cx_top, 30, 1890)), int(np.clip(cy_top, 30, 1050))
+            fh, fw = frame.shape[:2]
+            ix, iy = int(np.clip(cx_top, 30, max(31, fw - 30))), int(np.clip(cy_top, 30, max(31, fh - 30)))
             roi_before = float(frame[iy - 20:iy + 20, ix - 20:ix + 20].mean())
 
             self.send_udp("HIDE_SHAPES")
@@ -635,22 +752,88 @@ class LaserTracker:
         self.send_udp(summary)
         self.send_udp("CALIBRATED")
 
+    def auto_discover_linux_camera(self, req_w=1920, req_h=1080):
+        """Testa todas as cameras fisicas disponiveis e escolhe a que enxerga os 3 alvos ciano do autoteste."""
+        candidates = _list_linux_v4l2_candidates(self.config.get("camera_index", 0))
+        opened = []
+        for idx, name in candidates:
+            cap = _open_linux_v4l2_capture(idx, req_w, req_h)
+            if cap is not None:
+                _configure_v4l2_exposure(cap)
+                opened.append((idx, name, cap))
+
+        if not opened:
+            return self.config.get("camera_index", 0), None
+        if len(opened) == 1:
+            idx, name, cap = opened[0]
+            print(f"[AUTOFIX CAMERA V4L2] Unica camera disponivel: '{name}' (/dev/video{idx})")
+            return idx, cap
+
+        self.send_udp("STATUS:Auto-descoberta: testando cameras disponiveis...")
+        best_score = None
+        best_entry = opened[0]
+        for idx, name, cap in opened:
+            cam_score = (0, 0, -999.0)
+            for _ in range(4):
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    time.sleep(0.03)
+                    continue
+                ok, n_shapes, s_err, _ = self.detect_frame_and_shapes(frame)
+                cand_score = (1 if ok else 0, n_shapes, -s_err)
+                if cand_score > cam_score:
+                    cam_score = cand_score
+                if ok and n_shapes >= 2:
+                    break
+            print(f"[AUTO-DESCOBERTA] /dev/video{idx} ('{name}'): quad={cam_score[0]} formas={cam_score[1]}/3")
+            if best_score is None or cam_score > best_score:
+                best_score = cam_score
+                best_entry = (idx, name, cap)
+
+        chosen_idx, chosen_name, chosen_cap = best_entry
+        for idx, _, cap in opened:
+            if idx != chosen_idx:
+                cap.release()
+        print(f"[AUTO-DESCOBERTA] Camera selecionada: '{chosen_name}' (/dev/video{chosen_idx})")
+        return chosen_idx, chosen_cap
+
     def run(self, show_debug=False):
         pref_idx = self.config.get("camera_index", 2)
-        cam_idx, cap = find_xwf_camera_index(pref_idx, self.config["camera_width"], self.config["camera_height"])
+        if not sys.platform.startswith("win"):
+            cam_idx, cap = self.auto_discover_linux_camera(self.config["camera_width"], self.config["camera_height"])
+        else:
+            cam_idx, cap = find_xwf_camera_index(pref_idx, self.config["camera_width"], self.config["camera_height"])
         if cap is None or not cap.isOpened():
-            print("Erro critico: Nao foi possivel localizar ou abrir a camera XWF-1080P.")
-            self.send_udp("STATUS:ERRO - Camera XWF-1080P nao encontrada!")
+            print("Erro critico: Nao foi possivel localizar ou abrir nenhuma camera.")
+            self.send_udp("STATUS:ERRO - Nenhuma camera encontrada!")
+            self.send_udp("NO_CAMERA")
             return
+
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        old_w = int(self.config.get("camera_width", actual_w))
+        old_h = int(self.config.get("camera_height", actual_h))
+        if actual_w > 0 and actual_h > 0 and (actual_w != old_w or actual_h != old_h):
+            sx_scale = actual_w / float(old_w)
+            sy_scale = actual_h / float(old_h)
+            self.config["quad_corners"] = [
+                [int(round(pt[0] * sx_scale)), int(round(pt[1] * sy_scale))]
+                for pt in self.config["quad_corners"]
+            ]
+            self.config["camera_width"] = actual_w
+            self.config["camera_height"] = actual_h
+            self.update_matrix()
+            self.save_config()
 
         if cam_idx != self.config.get("camera_index"):
             self.config["camera_index"] = cam_idx
             self.save_config()
 
-        try:
-            cap.set(cv2.CAP_PROP_EXPOSURE, -4)
-        except Exception:
-            pass
+        if sys.platform.startswith("win"):
+            try:
+                cap.set(cv2.CAP_PROP_EXPOSURE, -4)
+            except Exception:
+                pass
 
         self.adaptive_threshold = max(22, int(self.config.get("detection_threshold", 28)))
         print("=== BangBang Engine Laser Tracker + Autoteste Inicial ===")

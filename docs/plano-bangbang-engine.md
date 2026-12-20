@@ -1,6 +1,6 @@
 # Plano de Implementação: BangBang Engine (Plataforma Modular de Tiro a Laser)
 
-Este plano define a arquitetura e as etapas para construir a **BangBang Engine** na pasta `D:\projetos\bang_bang`. Trata-se de uma plataforma base genérica, modular e reutilizável para jogos de tiro interativo utilizando o projetor **HY320**, a câmera **XWF-1080P** e disparos via **laser pointer**.
+Este plano define a arquitetura e as etapas para construir a **BangBang Engine** na pasta `D:\projetos\Engine_BangBang`. Trata-se de uma plataforma base genérica, modular e reutilizável para jogos de tiro interativo utilizando o projetor **HY320**, a câmera **XWF-1080P** e disparos via **laser pointer**.
 
 ---
 
@@ -43,10 +43,10 @@ flowchart TD
 
 ---
 
-## 3. Estrutura Modular do Projeto em `D:\projetos\bang_bang`
+## 3. Estrutura Modular do Projeto em `D:\projetos\Engine_BangBang`
 
 ```
-D:\projetos\bang_bang\
+D:\projetos\Engine_BangBang\
 ├── tools/                        # Executável portátil do Godot 4
 ├── tracker/                      # Módulo de visão em Python
 │   ├── laser_tracker.py          # Rastreador com Frame Differencing e calibração
@@ -87,7 +87,7 @@ D:\projetos\bang_bang\
 ## 5. Plano de Execução
 
 1. **Passo 1: Instalação e Preparação do Ambiente**
-   * Baixar e configurar o Godot 4.x (versão portátil para Windows) para `D:\projetos\bang_bang\tools`.
+   * Baixar e configurar o Godot 4.x (versão portátil para Windows) para `D:\projetos\Engine_BangBang\tools`.
 2. **Passo 2: Construção do Rastreador Robusto (`tracker/`)**
    * Implementar o algoritmo de *Frame Differencing* com thread de alta prioridade.
    * Salvar a matriz de homografia (mapeamento do retângulo da parede para $1920 \times 1080$).

@@ -1,6 +1,6 @@
 # Walkthrough & Baseline Validada: BangBang Engine v1.0
 
-Registro consolidado da arquitetura e dos parâmetros validados em campo na **BangBang Engine** (`D:\projetos\bang_bang`), usando **Projetor HY320 (Miracast)** + **Câmera USB XWF-1080P** + **Laser Pointer 650nm**.
+Registro consolidado da arquitetura e dos parâmetros validados em campo na **BangBang Engine** (`D:\projetos\Engine_BangBang`), usando **Projetor HY320 (Miracast)** + **Câmera USB XWF-1080P** + **Laser Pointer 650nm**.
 
 ---
 
@@ -41,7 +41,7 @@ Resultados medidos automaticamente pelo `selftest_report.json` durante a partida
 ---
 
 ## 3. Atalhos Rápidos Durante o Jogo
-* **Iniciar tudo direto no projetor:** `D:\projetos\bang_bang\iniciar_jogo.bat`
+* **Iniciar tudo direto no projetor:** `D:\projetos\Engine_BangBang\iniciar_jogo.bat`
 * **`T` ou `C`:** Re-executa o Autoteste Óptico + Autofix a qualquer momento.
 * **`M`:** Alterna manualmente o monitor/projetor.
 * **`F` ou `F11`:** Alterna tela cheia / janela.

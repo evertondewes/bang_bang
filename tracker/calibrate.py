@@ -32,6 +32,9 @@ def main():
 
     from laser_tracker import find_xwf_camera_index
     cam_idx, cap = find_xwf_camera_index(config.get("camera_index", 2), config.get("camera_width", 1920), config.get("camera_height", 1080))
+    if cap is None or not cap.isOpened():
+        print("Erro: Nao foi possivel abrir a camera para calibracao.")
+        return
     config["camera_index"] = cam_idx
 
     window_name = "Calibracao dos 4 Cantos (Clique: TL, TR, BR, BL | 'R'=Reset | 'S'=Salvar)"

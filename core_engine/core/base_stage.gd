@@ -47,6 +47,17 @@ var _screens_ready: bool = false
 
 func _ready() -> void:
 	randomize()
+	var mouse_mode: bool = (
+		OS.get_cmdline_user_args().has("--mouse")
+		or OS.get_cmdline_args().has("--mouse")
+		or OS.get_environment("BANGBANG_MOUSE").strip_edges() == "1"
+	)
+	if mouse_mode:
+		allow_mouse_debug = true
+	var windowed_mode: bool = (
+		OS.get_cmdline_user_args().has("--windowed")
+		or OS.get_cmdline_args().has("--windowed")
+	)
 	var err = udp.bind(UDP_PORT, "127.0.0.1")
 	if err == OK:
 		print("[BangBang BaseStage] Receptor de Laser UDP ativo em 127.0.0.1:", UDP_PORT)
@@ -59,7 +70,15 @@ func _ready() -> void:
 	build_calibration_overlay()
 	_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
 	_on_stage_ready()
-	await move_window_to_preferred_screen()
+	if not windowed_mode:
+		await move_window_to_preferred_screen()
+	if mouse_mode:
+		is_calibrating = false
+		if calib_overlay:
+			calib_overlay.visible = false
+		await get_tree().process_frame
+		_on_calibration_finished()
+		return
 	run_startup_calibration()
 
 ## Leva a janela para a tela do projetor de forma determinística e sem "pulos" automáticos:
@@ -166,6 +185,8 @@ func get_screen_wait_timeout() -> float:
 	var raw: String = OS.get_environment("BANGBANG_SCREEN_WAIT").strip_edges()
 	if raw.is_valid_float():
 		return clampf(float(raw), 0.0, 60.0)
+	if OS.get_name() != "Windows":
+		return 0.0
 	return 12.0
 
 func _screen_log(tag: String) -> void:
@@ -207,6 +228,8 @@ func get_requested_screen_index() -> int:
 					break
 				return int(raw) - 1
 
+	if OS.get_name() != "Windows":
+		return -1
 	return DEFAULT_SCREEN_NUMBER - 1
 
 ## Chamado quando o tracker pede SWAP_MONITOR: volta para a tela ideal calculada, nunca para outra.
@@ -231,13 +254,24 @@ func apply_fullscreen_on_screen(screen_idx: int) -> void:
 		return
 	var screen_pos = DisplayServer.screen_get_position(screen_idx)
 	var screen_size = DisplayServer.screen_get_size(screen_idx)
-	# No Windows, colocar primeiro em modo janela sem borda e forçar posição + tamanho exato da tela secundária
-	# evita que o driver volte a janela para o monitor primário ao ativar fullscreen
-	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
-	DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, true)
-	DisplayServer.window_set_current_screen(screen_idx)
-	DisplayServer.window_set_position(screen_pos)
-	DisplayServer.window_set_size(screen_size)
+	if OS.get_name() == "Windows":
+		# No Windows, colocar primeiro em modo janela sem borda e forçar posição + tamanho exato da tela secundária
+		# evita que o driver volte a janela para o monitor primário ao ativar fullscreen
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+		DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, true)
+		DisplayServer.window_set_current_screen(screen_idx)
+		DisplayServer.window_set_position(screen_pos)
+		DisplayServer.window_set_size(screen_size)
+	else:
+		# No Linux (Wayland/X11), sair de fullscreen antes de trocar de tela garante que
+		# o compositor (xdg_toplevel_set_fullscreen / EWMH) mova a janela para o monitor alvo.
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+		DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, false)
+		var cur_screen = DisplayServer.window_get_current_screen()
+		if screen_idx != cur_screen and screen_pos != DisplayServer.screen_get_position(cur_screen):
+			DisplayServer.window_set_current_screen(screen_idx)
+			DisplayServer.window_set_position(screen_pos + Vector2i(32, 32))
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
 	print("[BangBang BaseStage] Janela posicionada no projetor: pos=", DisplayServer.window_get_position(), " size=", DisplayServer.window_get_size(), " screen=", DisplayServer.window_get_current_screen())
 
 func cycle_monitor() -> void:
@@ -443,12 +477,13 @@ func start_laser_tracker() -> void:
 	cmd_udp.put_packet("QUIT".to_utf8_buffer())
 	
 	var tracker_path = ProjectSettings.globalize_path("res://../tracker/laser_tracker.py")
-	if not FileAccess.file_exists(tracker_path):
-		tracker_path = "D:/projetos/bang_bang/tracker/laser_tracker.py"
+	if not FileAccess.file_exists(tracker_path) and OS.get_name() == "Windows":
+		tracker_path = "D:/projetos/Engine_BangBang/tracker/laser_tracker.py"
 
 	if FileAccess.file_exists(tracker_path):
 		print("[BangBang BaseStage] Iniciando Rastreador de Laser: ", tracker_path)
-		tracker_pid = OS.create_process("python", [tracker_path])
+		var py_bin: String = "python" if OS.get_name() == "Windows" else "python3"
+		tracker_pid = OS.create_process(py_bin, [tracker_path])
 		if tracker_pid > 0:
 			print("[BangBang BaseStage] Rastreador iniciado com PID: ", tracker_pid)
 	else:
@@ -503,6 +538,19 @@ func _process(delta: float) -> void:
 			continue
 		elif pkt == "CALIBRATED":
 			print("[BangBang BaseStage] Autoteste e calibracao concluidos!")
+			finish_calibration()
+			continue
+		elif pkt == "NO_CAMERA":
+			print("[BangBang BaseStage] Nenhuma camera detectada; ativando fallback de mouse.")
+			allow_mouse_debug = true
+			if _selftest_banner:
+				_selftest_banner.text = "SEM CAMERA — MODO MOUSE ATIVADO"
+				_selftest_banner.visible = true
+				_selftest_banner.modulate.a = 1.0
+				var tw_mc = create_tween()
+				tw_mc.tween_interval(4.5)
+				tw_mc.tween_property(_selftest_banner, "modulate:a", 0.0, 0.6)
+				tw_mc.tween_callback(func(): _selftest_banner.visible = false)
 			finish_calibration()
 			continue
 		if is_calibrating:

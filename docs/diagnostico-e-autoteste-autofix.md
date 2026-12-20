@@ -11,7 +11,7 @@ A câmera **XWF-1080P** abriu corretamente no índice `2` (`1920x1080`) e enxerg
 Contudo, **nenhum tiro foi enviado para o jogo** durante toda a partida (`last_shot_debug.jpg` não foi atualizado).
 
 ````carousel
-![Erro no teste de 01:07:40 — O ruído ISO da câmera fez a calibração abraçar a parede inteira (linha verde nas bordas da foto)](D:/projetos/bang_bang/tracker/last_calib_debug.jpg)
+![Erro no teste de 01:07:40 — O ruído ISO da câmera fez a calibração abraçar a parede inteira (linha verde nas bordas da foto)](D:/projetos/Engine_BangBang/tracker/last_calib_debug.jpg)
 <!-- slide -->
 ![Correção validada na mesma imagem — Contorno fechado + limiar dinâmico cravando os 4 cantos exatos da projeção](C:/Users/Everton/.gemini/antigravity/brain/2988b1a8-86d5-441a-b453-3a385827ea35/fixed_calib_verification.jpg)
 ````

@@ -1,6 +1,6 @@
 # BangBang Engine — Plataforma Modular de Jogos de Tiro a Laser (Projetor + Visão Computacional)
 
-> **Documento de Contexto & Handoff Técnico (AI / Dev Ready):** Este arquivo descreve integralmente a arquitetura, hardware, protocolo UDP, regras ópticas, classes base e estado atual da **BangBang Engine** (`D:\projetos\bang_bang`), permitindo que qualquer modelo ou desenvolvedor dê continuidade imediata ao motor ou crie novos jogos sobre ele.
+> **Documento de Contexto & Handoff Técnico (AI / Dev Ready):** Este arquivo descreve integralmente a arquitetura, hardware, protocolo UDP, regras ópticas, classes base e estado atual da **BangBang Engine** (`D:\projetos\Engine_BangBang`), permitindo que qualquer modelo ou desenvolvedor dê continuidade imediata ao motor ou crie novos jogos sobre ele.
 
 ---
 
@@ -26,12 +26,14 @@ O sistema funciona em **malha fechada óptica**:
 | **Latência Miracast Medida** | `~348–351 ms` (medida automaticamente em malha fechada a cada boot e compensada no histórico de hitbox dos alvos) |
 | **Precisão Espacial** | Erro de alinhamento das formas na parede: `~7.6 px` em `1920x1080` \| Erro sub-pixel do detector de laser: `< 0.8 px` |
 
+> **Compatibilidade de sistemas:** o Windows 11 com DirectShow + Miracast é a plataforma validada em campo. A engine também tem suporte Linux (V4L2 + X11/Wayland), com câmera automática, `python3` e seleção automática de tela externa; a validação física em Linux depende da câmera/projetor instalados.
+
 ---
 
 ## 3. Estrutura de Diretórios
 
 ```text
-D:\projetos\bang_bang\
+D:\projetos\Engine_BangBang\
 ├── README.md                          # Este documento de contexto e arquitetura
 ├── iniciar_jogo.bat                   # Launcher principal (abre Godot; o Godot gerencia o Python automaticamente)
 ├── iniciar_tudo.bat                   # Launcher alternativo equivalente
@@ -88,15 +90,18 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
   2. `AssetLoader.load_texture(path, true)` aplica automaticamente `sanitize_image_for_red_laser(img)`, convertendo qualquer pixel com $R > G$ para equivalentes ciano/esmeralda/dourado-esverdeado ($R \le G$). Assim, **100% do cenário e dos sprites têm `pure_red == 0`** para a câmera!
   3. **Exceção controlada (Furo de Bala com Sangue):** `BaseStage.spawn_shot_marker()` desenha um pequeno furo de bala com respingo carmesim (`~1%` da tela, duração `300 ms`). Para evitar auto-disparo (loop óptico), `laser_tracker.py` aplica uma **máscara anti-eco espacial** (`self._recent_impacts`, raio `24 px` por `550 ms`) na coordenada exata de cada tiro recém-disparado.
 
-### 4.2. Seleção Determinística da Câmera via COM DirectShow (`dshow_devices.py`)
+### 4.2. Seleção Determinística da Câmera (DirectShow no Windows, V4L2 no Linux)
 * O Windows altera frequentemente a ordem dos índices (`0`, `1`, `2`) entre a webcam interna do notebook (`HD User Facing`, 720p), câmeras virtuais (*Phone Link / OBS*) e a câmera USB externa (**`XWF-1080P`**).
 * **Nunca** abra `cv2.VideoCapture(0)` fixo nem faça varredura cega abrindo todas as câmeras (abrir o índice da câmera virtual do Windows Phone Link aciona a câmera do celular do usuário).
 * `dshow_devices.resolve_xwf_dshow_index("XWF-1080P", "vid_1bcf")` lê a tabela COM `CLSID_VideoInputDeviceCategory` sem abrir nenhum stream e descobre o índice exato da **XWF-1080P** antes de chamar `cv2.VideoCapture(exact_idx, cv2.CAP_DSHOW)`.
+* No Linux, `_list_linux_v4l2_candidates()` lê `/sys/class/video4linux/video*`, ignora câmeras IR/virtuais/OBS e prioriza **XWF-1080P / VID `1bcf` → USB externa → integrada**. A abertura usa `cv2.CAP_V4L2`, `MJPG` e exposição automática (`CAP_PROP_AUTO_EXPOSURE = 3`), sem aplicar o ajuste `-4` exclusivo do DirectShow.
+* Com duas ou mais câmeras físicas no Linux, `auto_discover_linux_camera()` testa cada uma contra a moldura e as 3 formas ciano do autoteste e escolhe a que realmente enxerga a projeção.
+* Se nenhuma câmera abrir, o tracker envia `"NO_CAMERA"` e o `BaseStage` ativa o modo mouse automaticamente, sem travar na calibração.
 
 ### 4.3. Controle de Ruído ISO CMOS (Sem Veto Global Estreito)
 * No escuro, o auto-ganho da XWF-1080P gera granulação térmica quadro-a-quadro.
 * **Armadilha histórica corrigida:** Nunca coloque um veto global baixo como `np.count_nonzero(laser_delta > 16) < 180` — isso bloqueava 100% dos quadros no escuro.
-* O tracker aplica suavização `GaussianBlur((3, 3), 0.6)`, mede o piso de ruído real no boot (`measure_and_autofix_noise_floor`, percentil `99.98` + pico observado) para calibrar `adaptive_threshold` (tipicamente `28..44`) e usa veto global amplo (`> 3500 px`) apenas contra clarões bruscos de luz ambiente na sala.
+* O tracker aplica suavização `GaussianBlur((3, 3), 0.6)` e mede o ruído **somente dentro da máscara da projeção dilatada**. `measure_and_autofix_noise_floor` usa o percentil `99.98` e a **mediana dos picos** (imune a um quadro isolado de ajuste de exposição) para calibrar `adaptive_threshold` no intervalo **`20..34`**. O veto global amplo (`> 3500 px`) continua reservado para clarões bruscos de luz ambiente.
 
 ### 4.4. Protocolo UDP Bidirecional (Zero Hijack de Mouse)
 * O rastreador **não move nem clica com o mouse do Windows**. Toda comunicação entre Python e Godot ocorre via UDP localhost:
@@ -107,6 +112,7 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
     * `"HIDE_SHAPES"`: Solicita apagar as 3 formas internas para cronometrar a latência óptica real do Miracast.
     * `"SELFTEST_OK|cam=...|calib=...|shapes=...|lat=...ms|thr=...|laser=..."`: Relatório final do autoteste.
     * `"CALIBRATED"`: Encerra o overlay de calibração e libera o início da partida.
+    * `"NO_CAMERA"`: Nenhuma câmera disponível; ativa `allow_mouse_debug`, mostra o aviso `"SEM CAMERA — MODO MOUSE ATIVADO"` e encerra a calibração.
   * **Porta `49556` (Godot $\rightarrow$ Python):**
     * `"PING"`: Enviado a cada `2.5s` pelo `BaseStage`. Se o Python ficar `> 12s` sem receber `PING` (ex: crash ou fechamento forçado do jogo), o *watchdog* encerra o processo e libera a câmera USB.
     * `"SELFTEST"` ou `"CALIBRATE"`: Re-executa o autoteste e recalibração sob demanda (teclas `T` ou `C`).
@@ -121,6 +127,7 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
 * Diagnóstico: `%APPDATA%\Godot\app_userdata\BangBang Engine\display.log` registra telas, resoluções e escolha a cada boot.
 * `SWAP_MONITOR` vindo do tracker apenas **confirma/retorna** a janela para a tela preferida quando ela ainda está ativa; se já estiver nela, é ignorado. Um *watchdog* de 1s reafirma a tela preferida caso driver/Miracast devolvam a janela ao monitor principal.
 * O tracker espera até **4.5s** pelo primeiro quadro iluminado do projetor antes de julgar a calibração (o Miracast demora a acender), em vez de desistir no escuro.
+* **Linux (X11/Wayland):** sem override explícito (`BANGBANG_SCREEN`, `preferred_screen_index` ou `--screen`), a tela é escolhida automaticamente (prioriza monitor externo/estendido e cai para tela única/espelhada). O timeout de espera do Miracast é `0` fora do Windows, salvo valor explícito em `BANGBANG_SCREEN_WAIT`. A janela sai de fullscreen, é movida para a tela alvo e só então entra em fullscreen, fluxo compatível com o compositor.
 * Com 3 telas ativas, escolha determinística: Tela 3. Se a numeração mudar no Windows, edite `BANGBANG_SCREEN=3` no `.bat`.
 * Observação: o Godot consome `--screen` e o remove de `OS.get_cmdline_args()` (e loga `out of bounds` quando o índice excede a quantidade de telas ativas, como no modo "Apenas segunda tela"); por isso a variável de ambiente é a fonte de verdade.
 * A tecla **`M`** alterna manualmente de monitor durante a partida; **`F`/`F11`** alterna janela/tela cheia.
@@ -134,11 +141,20 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
 * `LaserTracker.compute_pair_delta()` combina duas medidas complementares do pulso de 650 nm entre dois quadros:
   * `red_excess_delta = pure_red(t) − pure_red(t−1)` — ótimo no escuro/ambiente controlado;
   * `selective_red_jump = ΔR − ΔG`, habilitado **apenas** nos pixels com dominância real de vermelho (`pure_red ≥ 10` ou `R ≥ 205`) — capta o laser mesmo sobre **vídeo FMV claro**, onde a cena inteira muda e o excesso vermelho puro sozinho não separa o pulso do movimento.
-* Delta final: `max(red_excess_delta, gated_jump, min(ΔR, pure_red))`.
+* Delta final: `max(red_excess_delta, gated_jump, min(ΔR, pure_red))`. Em superfícies brancas/claras saturadas (`R ≥ 235`, `ΔR ≥ 7`, `pure_red ≥ 6`), um pulso seletivo é amplificado em `2×` para compensar a compressão de R perto de 255.
 * O portão de dominância é o que mantém a regra $R \le G$ segura: sobre conteúdo FMV que respeita a paleta, o salto seletivo é zerado (medido em cena clara `R=200/G=190`: delta máx. **10**, contra piso de threshold **22** → nenhum falso positivo).
 * Validado com quadros sintéticos: um spot de `3x3 px` com `R=240, G=B=35` é detectado em `(100.5, 120.5)` para um spot real em `(100, 120)` — erro sub-pixel < 1 px, `score=1030`.
 * `compute_pure_red()` passou a devolver também `g_clean`, e `detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pure_red, ...)` carrega os três canais entre pares de quadros.
+* `detect_laser_in_pair()` aceita também o ramo `bright_ok` em superfícies muito claras (`local_bg_r ≥ 200`, `peak_r ≥ 242`, pulso mínimo menor) e preserva o portão rigoroso para superfícies normais.
+* A máscara da projeção é dilatada em **6 px** (`kernel 13×13`), preservando tiros junto às bordas; `map_to_screen()` continua limitando a coordenada à tela.
 * **Origem:** desenvolvido no projeto *Mad Dog McCree* (FMV claro em tela cheia) e portado de volta para a engine em 2026-12-12.
+
+### 4.8. Independência de Resolução, Mouse/Fallback e Modo Janela
+* `is_valid_screen_quad(corners, frame_w, frame_h)` valida largura/altura da projeção como fração do frame real (`20%..92%` da largura, `25%..95%` da altura), em vez de pixels fixos de 1080p. A detecção usa contornos de `4%..85%` da área e até os 5 maiores candidatos, sem o recorte fixo `highpass[:, :520] = 0`.
+* Se a câmera abrir em resolução diferente da salva em `calibration.json`, `run()` reescala `quad_corners`, atualiza `camera_width`/`camera_height`, reconstrói a máscara e salva a configuração. A ROI de feedback também é limitada dinamicamente ao tamanho real do frame.
+* **Depuração sem câmera:** `-- --mouse` (ou `BANGBANG_MOUSE=1`) ativa o mouse imediatamente e pula a calibração; `"NO_CAMERA"` faz o mesmo automaticamente se o tracker não abrir câmera.
+* **Janela:** `-- --windowed` pula o posicionamento em tela cheia; útil para desenvolvimento ou para forçar uma janela.
+* **Processo Python:** `BaseStage` usa `python` no Windows e `python3` nos demais sistemas; o fallback de caminho `D:/...` só é usado no Windows.
 
 ---
 
@@ -167,11 +183,13 @@ Para criar qualquer novo jogo (ex: *Duck Hunt*, *Mad Dog McCree*, *Wild Gunman*,
 ## 6. Comandos Úteis, Atalhos e Notas para Agentes de IA
 
 ### Como Executar
-* **Pelo Usuário (Desktop Real):** Executar `D:\projetos\bang_bang\iniciar_jogo.bat`.
+* **Pelo Usuário (Desktop Real):** Executar `D:\projetos\Engine_BangBang\iniciar_jogo.bat`.
+* **Linux (X11 ou Wayland), a partir da raiz do projeto:** `godot --path core_engine` — a engine escolhe automaticamente uma tela externa quando existir. Para testar sem câmera: `godot --path core_engine -- --mouse` (ou `BANGBANG_MOUSE=1`). Para forçar janela: `godot --path core_engine -- --windowed`.
+* **Flags de depuração:** `-- --mouse` / `BANGBANG_MOUSE=1` para fallback de mouse; `-- --windowed` para não ocupar a tela inteira; `-- --screen N` (ou `BANGBANG_SCREEN=N`) para escolher a tela no Windows.
 * **Validação Headless de Compilação GDScript + Python (para Agentes de IA):**
   ```powershell
-  godot --headless --path "D:\projetos\bang_bang\core_engine" --quit
-  python -m py_compile "D:\projetos\bang_bang\tracker\laser_tracker.py" "D:\projetos\bang_bang\tracker\dshow_devices.py"
+  godot --headless --path "D:\projetos\Engine_BangBang\core_engine" --quit
+  python -m py_compile "D:\projetos\Engine_BangBang\tracker\laser_tracker.py" "D:\projetos\Engine_BangBang\tracker\calibrate.py" "D:\projetos\Engine_BangBang\tracker\dshow_devices.py"
   ```
 * **Nota Crítica sobre Sandboxes de Agentes no Windows:** Ferramentas de execução de comandos de agentes de IA que rodam em desktops isolados (`exebox-*` / sessão não-interativa) **não projetam janelas visíveis no monitor físico/Miracast do usuário**, embora consigam ler a câmera USB normalmente. Para testes visuais reais de calibração na parede, peça ao usuário iniciar pelo `iniciar_jogo.bat` no desktop dele e inspecione os artefatos gerados em `tracker/selftest_report.json`, `tracker/last_calib_debug.jpg`, `tracker/last_selftest_shapes_warped.jpg` e `tracker/last_shot_debug.jpg`.
 
@@ -185,6 +203,7 @@ Para criar qualquer novo jogo (ex: *Duck Hunt*, *Mad Dog McCree*, *Wild Gunman*,
 
 ## 7. Próximos Passos Naturais / Ideias de Evolução
 
+* **Catálogo de jogos clássicos (pesquisa pronta):** [`docs/catalogo-jogos-classicos-tiro.md`](docs/catalogo-jogos-classicos-tiro.md) — ~100 jogos de fliperama/console classificados por viabilidade na engine (🟢 A direto · 🟡 B médio · 🟠 C pesado · 🔴 D inviável), com Top 12 priorizado, 7 adaptações de engine (recarga sem botão, tiro contínuo, cobertura, "abaixar a arma", 2 jogadores, FMV, janelas) e roadmap em 4 fases.
 * **Modo Multiplayer para 2 Jogadores (2 Cores de Laser):**
   * **P1:** Laser Vermelho (`650nm`, canal $R \gg G, B$) \| **P2:** Laser Verde (`532nm`, canal $G \gg R, B$).
   * Ajustar fundo/paleta para tons predominantemente azuis (`#001033`) e estender o pacote UDP para `"<player_id>,<sx>,<sy>"`.

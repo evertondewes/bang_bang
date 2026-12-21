@@ -1,7 +1,8 @@
 """
-BangBang Engine - Laser Tracker Universal com Autoteste Inicial Otimizado & Autofix
+BangBang Engine - Laser Tracker Universal com Autoteste Inicial Otimizado & Autofix (v1.0 Baseline + FMV)
 Fluxo de Inicialização (< 2.5s):
-1. [AUTOFIX PID & USB] Encerra instâncias órfãs anteriores e localiza automaticamente a XWF-1080P (1920x1080).
+1. [AUTOFIX PID & USB] Encerra instâncias órfãs anteriores e localiza diretamente a XWF-1080P (VID_1BCF) via COM DirectShow,
+   sem jamais acionar a câmera virtual do celular (Phone Link) ou OBS.
 2. [AUTOFIX NOISE FLOOR] Mede o piso de ruído térmico/ISO real do sensor CMOS e calibra o detection_threshold ótimo.
 3. [AUTOTESTE DE PROJEÇÃO & FORMAS] Lê a moldura ciano (contorno fechado imune a ruído) e verifica as 3 formas
    geométricas projetadas pelo Godot (Quadrado Esquerdo, Triângulo Topo, Círculo Direito) no espaço 1920x1080.
@@ -34,10 +35,10 @@ UDP_PORT = 49555
 CALIB_LISTEN_PORT = 49556
 
 DEFAULT_VALID_CORNERS = [
-    [739, 160],
-    [1554, 137],
-    [1602, 880],
-    [735, 866]
+    [745, 161],
+    [1556, 137],
+    [1607, 878],
+    [740, 865]
 ]
 
 # Posições esperadas das 3 formas geométricas de autoteste projetadas pelo BaseStage (em 1920x1080)
@@ -111,11 +112,20 @@ def is_valid_screen_quad(corners, frame_w=1920, frame_h=1080):
 
 
 def _configure_v4l2_exposure(cap):
-    """Mantem exposicao automatica V4L2 (evita tela preta em webcams de notebook com range diferente)."""
+    """Ajusta V4L2 para 30 FPS reais sem estourar o branco da projecao (exp=330, gain=4);
+    reverte para auto se a camera ficar escura demais (<40)."""
     try:
-        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)  # V4L2 Aperture Priority (Auto)
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)  # V4L2 manual
+        cap.set(cv2.CAP_PROP_EXPOSURE, 330)     # ~33ms -> mantem 30 FPS reais e parede sem clipping
+        cap.set(cv2.CAP_PROP_GAIN, 4)
         for _ in range(5):
             cap.read()
+        ret, f = cap.read()
+        if not ret or f is None or int(f.max()) < 40:
+            cap.set(cv2.CAP_PROP_GAIN, 0)
+            cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)  # fallback auto
+            for _ in range(5):
+                cap.read()
     except Exception:
         pass
 
@@ -301,7 +311,7 @@ class LaserTracker:
         self.inv_matrix = cv2.getPerspectiveTransform(dst, src)
         self.mask = np.zeros((self.config["camera_height"], self.config["camera_width"]), dtype=np.uint8)
         cv2.fillPoly(self.mask, [self.screen_poly], 255)
-        # Margem de 6px na máscara para não cortar tiros colados nas bordas da projeção.
+        # Margem de 6px na mascara para nao cortar tiros colados nas bordas (ex.: alvos proximos as bordas).
         # O clamp de map_to_screen() mantem a coordenada dentro de [0..screen_width-1, 0..screen_height-1].
         self.mask = cv2.dilate(self.mask, np.ones((13, 13), np.uint8), iterations=1)
 
@@ -347,16 +357,9 @@ class LaserTracker:
         raw_g_delta = cv2.subtract(g_clean, prev_g_clean)
         selective_red_jump = cv2.subtract(raw_r_delta, raw_g_delta)
         # Só habilita o salto seletivo onde o pixel atingiu dominância real de vermelho (impossível no vídeo FMV R<=G)
-        red_dom_mask = ((pure_red >= 10) | (r_clean >= 205)).astype(np.uint8) * 255
+        red_dom_mask = ((pure_red >= 12) | ((r_clean >= 240) & (pure_red >= 8))).astype(np.uint8) * 255
         gated_jump = cv2.bitwise_and(selective_red_jump, red_dom_mask)
-        base_delta = cv2.max(red_excess_delta, cv2.max(gated_jump, cv2.min(raw_r_delta, pure_red)))
-        # Em superfícies brancas/claras saturadas pela projeção, R já está perto de 255 e o salto
-        # absoluto é comprimido. Se R atingiu saturação (>=235) com ganho seletivo de vermelho
-        # sobre G/B, amplifica o pulso em 2x para vencer o threshold.
-        bright_sat_mask = ((r_clean >= 235) & (raw_r_delta >= 7) & (pure_red >= 6)).astype(np.uint8) * 255
-        bright_pulse = cv2.bitwise_and(cv2.max(red_excess_delta, selective_red_jump), bright_sat_mask)
-        bright_boost = cv2.multiply(bright_pulse, 2)
-        return cv2.max(base_delta, bright_boost)
+        return cv2.max(red_excess_delta, cv2.max(gated_jump, cv2.min(raw_r_delta, pure_red)))
 
     def measure_and_autofix_noise_floor(self, cap, num_pairs=6):
         """[AUTOFIX 3] Mede o ruído quadro-a-quadro real da câmera e ajusta o threshold acima do piso térmico."""
@@ -381,10 +384,10 @@ class LaserTracker:
 
         if max_list:
             self.noise_floor_p999 = float(np.median(p999_list))
-            # Usa mediana dos picos para que um único frame de ajuste de exposição
+            # Usa mediana dos picos para que um único frame de ajuste de exposição (ex.: PicoRuido=94)
             # não trave o adaptive_threshold no teto e cegue alvos claros/brancos.
             self.noise_max_observed = float(np.median(max_list))
-            optimal_thresh = int(max(20.0, min(34.0, max(self.noise_floor_p999 + 8.0, self.noise_max_observed + 4.0))))
+            optimal_thresh = int(max(26.0, min(36.0, max(self.noise_floor_p999 + 12.0, self.noise_max_observed + 8.0))))
             self.adaptive_threshold = optimal_thresh
             self.config["detection_threshold"] = optimal_thresh
             self.save_config()
@@ -414,37 +417,117 @@ class LaserTracker:
         _, binary = cv2.threshold(blur, dyn_thresh, 255, cv2.THRESH_BINARY)
         # Fecha quebras da moldura fina causadas por exposição baixa/vinheta, para que
         # ela volte a ser um contorno fechado único em vez de vários segmentos soltos.
-        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8), iterations=2)
 
         contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             return False, 0, 999.0, peak_val
 
-        contours = sorted(contours, key=cv2.contourArea, reverse=True)
+        # Ordena pela area do convexHull: se a moldura ciano tiver pequena abertura lateral,
+        # contourArea() mede so a espessura da linha (~9000px), enquanto o hull tem a area real da tela!
+        contours = sorted(contours, key=lambda c: cv2.contourArea(cv2.convexHull(c)), reverse=True)
         detected_corners = None
 
         frame_area = float(frame.shape[0] * frame.shape[1])
         min_area = frame_area * 0.04
         max_area = frame_area * 0.85
 
+        candidate_hulls = []
         for c in contours[:5]:
-            area = cv2.contourArea(c)
-            if min_area <= area <= max_area:
-                hull = cv2.convexHull(c)
-                for eps in [0.015, 0.02, 0.03, 0.04, 0.05]:
-                    approx = cv2.approxPolyDP(hull, eps * cv2.arcLength(hull, True), True)
-                    if len(approx) == 4:
-                        cand = order_points(approx.reshape(4, 2))
-                        if is_valid_screen_quad(cand, frame.shape[1], frame.shape[0]):
-                            detected_corners = cand
-                            break
-            if detected_corners:
-                break
+            hull = cv2.convexHull(c)
+            h_area = cv2.contourArea(hull)
+            if min_area <= h_area <= max_area:
+                candidate_hulls.append(hull)
 
-        if not detected_corners:
+        # Sempre inclui o hull combinado dos contornos principais como candidato adicional:
+        # se uma fenda >= 30px partiu a moldura em 2 metades, cada metade pode falhar ou
+        # dar 0 formas, enquanto o hull combinado recupera os 4 cantos exatos!
+        # Também testa prefixos [:k] (k=2..4) para ignorar frestas claras distantes na parede/porta.
+        sig_contours = [c for c in contours[:12] if cv2.contourArea(c) >= 120]
+        if len(sig_contours) >= 2:
+            merged_hull = cv2.convexHull(np.vstack(sig_contours))
+            m_area = cv2.contourArea(merged_hull)
+            if min_area <= m_area <= max_area:
+                candidate_hulls.append(merged_hull)
+            for k in (2, 3, 4):
+                if len(sig_contours) > k:
+                    sub_hull = cv2.convexHull(np.vstack(sig_contours[:k]))
+                    sub_area = cv2.contourArea(sub_hull)
+                    if min_area <= sub_area <= max_area:
+                        candidate_hulls.append(sub_hull)
+
+        candidate_quads = []
+        for hull in candidate_hulls:
+            for eps in [0.015, 0.02, 0.03, 0.04, 0.05]:
+                approx = cv2.approxPolyDP(hull, eps * cv2.arcLength(hull, True), True)
+                if len(approx) == 4:
+                    cand = order_points(approx.reshape(4, 2))
+                    if is_valid_screen_quad(cand, frame.shape[1], frame.shape[0]):
+                        if cand not in candidate_quads:
+                            candidate_quads.append(cand)
+                        break
+
+        if not candidate_quads:
             return False, 0, 999.0, peak_val
 
-        # Atualiza matriz de perspectiva com os 4 cantos cravados
+        def _eval_quad(quad):
+            src_q = np.array(quad, dtype=np.float32)
+            dst_q = np.array([[0, 0], [1920, 0], [1920, 1080], [0, 1080]], dtype=np.float32)
+            mat_q = cv2.getPerspectiveTransform(src_q, dst_q)
+            w_img = cv2.warpPerspective(frame, mat_q, (1920, 1080))
+            wb, wg, wr = cv2.split(w_img)
+            w_sig = cv2.subtract(cv2.max(wb, wg), cv2.multiply(wr, 0.5))
+            # Kernel 241x241 (> 170px do quadrado esquerdo) evita esvaziar o centro da forma
+            w_bg = cv2.blur(w_sig, (241, 241))
+            w_hp = cv2.subtract(w_sig, w_bg)
+            w_thresh_val = max(18, int(float(w_hp[175:905, 175:1745].max()) * 0.42))
+            _, w_bin = cv2.threshold(w_hp, w_thresh_val, 255, cv2.THRESH_BINARY)
+            inner_mask = np.zeros_like(w_bin)
+            inner_mask[175:1080 - 175, 175:1920 - 175] = 255
+            shapes_bin = cv2.bitwise_and(w_bin, inner_mask)
+            s_contours, _ = cv2.findContours(shapes_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            centers = []
+            for sc in s_contours:
+                a = cv2.contourArea(sc)
+                if 2200 <= a <= 85000:
+                    mm = cv2.moments(sc)
+                    if mm["m00"] > 0:
+                        cx = mm["m10"] / mm["m00"]
+                        cy = mm["m01"] / mm["m00"]
+                        centers.append((cx, cy))
+                        cv2.drawContours(w_img, [sc], -1, (0, 255, 0), 3)
+                        cv2.circle(w_img, (int(cx), int(cy)), 8, (0, 255, 255), -1)
+            m_shapes = 0
+            errs = []
+            for _name, ex, ey in EXPECTED_TEST_SHAPES:
+                best_d = 9999.0
+                for (fx, fy) in centers:
+                    d = float(np.hypot(fx - ex, fy - ey))
+                    if d < best_d:
+                        best_d = d
+                if best_d <= 85.0:
+                    m_shapes += 1
+                    errs.append(best_d)
+                    cv2.circle(w_img, (int(ex), int(ey)), 14, (255, 100, 0), 2)
+            a_err = float(np.mean(errs)) if errs else 999.0
+            return m_shapes, a_err, w_img
+
+        best_quad = None
+        best_res = None
+        for q in candidate_quads:
+            ms, ae, wi = _eval_quad(q)
+            if best_res is None or (ms, -ae) > (best_res[0], -best_res[1]):
+                best_quad = q
+                best_res = (ms, ae, wi)
+            if ms == 3 and ae <= 15.0:
+                break
+
+        detected_corners = best_quad
+        matched_shapes, avg_err, warped = best_res
+
+        # Atualiza matriz de perspectiva e resolucao real da camera com os 4 cantos cravados
+        self.config["camera_width"] = int(frame.shape[1])
+        self.config["camera_height"] = int(frame.shape[0])
         self.config["quad_corners"] = detected_corners
         self.save_config()
         self.update_matrix()
@@ -457,47 +540,6 @@ class LaserTracker:
         except Exception:
             pass
 
-        # Retifica a parede para 1920x1080 e verifica se enxerga as 3 formas geométricas internas!
-        warped = cv2.warpPerspective(frame, self.matrix, (1920, 1080))
-        wb, wg, wr = cv2.split(warped)
-        w_sig = cv2.subtract(cv2.max(wb, wg), cv2.multiply(wr, 0.5))
-        w_bg = cv2.blur(w_sig, (121, 121))
-        w_hp = cv2.subtract(w_sig, w_bg)
-        w_thresh_val = max(28, int(float(w_hp[175:905, 175:1745].max()) * 0.42))
-        _, w_bin = cv2.threshold(w_hp, w_thresh_val, 255, cv2.THRESH_BINARY)
-
-        # Isola apenas o miolo da tela (ignorando a moldura externa de 165px)
-        inner_mask = np.zeros_like(w_bin)
-        inner_mask[175:1080 - 175, 175:1920 - 175] = 255
-        shapes_bin = cv2.bitwise_and(w_bin, inner_mask)
-
-        s_contours, _ = cv2.findContours(shapes_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        found_centers = []
-        for sc in s_contours:
-            a = cv2.contourArea(sc)
-            if 2200 <= a <= 85000:
-                mm = cv2.moments(sc)
-                if mm["m00"] > 0:
-                    cx = mm["m10"] / mm["m00"]
-                    cy = mm["m01"] / mm["m00"]
-                    found_centers.append((cx, cy))
-                    cv2.drawContours(warped, [sc], -1, (0, 255, 0), 3)
-                    cv2.circle(warped, (int(cx), int(cy)), 8, (0, 255, 255), -1)
-
-        matched_shapes = 0
-        errors = []
-        for name, ex, ey in EXPECTED_TEST_SHAPES:
-            best_d = 9999.0
-            for (fx, fy) in found_centers:
-                d = float(np.hypot(fx - ex, fy - ey))
-                if d < best_d:
-                    best_d = d
-            if best_d <= 85.0:
-                matched_shapes += 1
-                errors.append(best_d)
-                cv2.circle(warped, (int(ex), int(ey)), 14, (255, 100, 0), 2)
-
-        avg_err = float(np.mean(errors)) if errors else 999.0
         try:
             cv2.imwrite(DEBUG_WARPED_SHAPES_FILE, warped)
         except Exception:
@@ -535,7 +577,6 @@ class LaserTracker:
         best_sub_spot = None
         best_score = 0
 
-        # Se houver muitos pequenos grãos por oscilação da câmera, avalia apenas os 12 maiores/mais fortes
         if len(contours) > 25:
             return None, r_clean, g_clean, pure_red
 
@@ -566,19 +607,19 @@ class LaserTracker:
             spatial_prominence = peak_r - local_bg_r
             pure_prominence = peak_pure_red - local_bg_pure
 
-            is_bright_surface = (local_bg_r >= 200.0 and peak_r >= 242)
+            is_bright_surface = (local_bg_r >= 200.0 and peak_r >= 245)
             normal_ok = (
-                (peak_pure_red >= 18 or peak_r >= 210)
-                and pure_prominence >= 16
-                and spatial_prominence >= 20
-                and peak_r >= 48
+                peak_pure_red >= 14
+                and (pure_prominence >= 12 or peak_delta >= thresh_val + 8)
+                and spatial_prominence >= 18
+                and peak_r >= 44
             )
             bright_ok = (
                 is_bright_surface
-                and peak_pure_red >= 6
-                and pure_prominence >= 6
-                and spatial_prominence >= 6
-                and peak_delta >= max(16, int(thresh_val * 0.65))
+                and peak_pure_red >= 14
+                and pure_prominence >= 12
+                and spatial_prominence >= 10
+                and peak_delta >= thresh_val
             )
             if normal_ok or bright_ok:
                 score = int(peak_delta * 2 + peak_pure_red * 2 + max(0.0, spatial_prominence))
@@ -642,9 +683,9 @@ class LaserTracker:
             ret, f = cap.read()
             if ret and f is not None:
                 frame = f
-                # Basta haver luz projetada (a moldura ciano tem picos > 120); o
+                # Basta haver luz projetada (a moldura ciano tem picos > 45 em exp=330); o
                 # fundo de calibração é preto, então exigir brilho médio nunca dava certo.
-                if f.max() > 120:
+                if f.max() > 45:
                     break
             time.sleep(0.03)
 
@@ -707,7 +748,6 @@ class LaserTracker:
         synth_ok, synth_err = (False, 999.0)
         if frame is not None:
             synth_ok, synth_err = self.run_synthetic_laser_selftest(frame)
-            # Autofix extra: se o threshold ficou alto demais para o laser sintético, reduz suavemente
             if not synth_ok and self.adaptive_threshold > 22:
                 self.adaptive_threshold = 22
                 self.config["detection_threshold"] = 22
@@ -715,7 +755,7 @@ class LaserTracker:
                 synth_ok, synth_err = self.run_synthetic_laser_selftest(frame)
 
         elapsed_ms = int((time.time() - t_start) * 1000)
-        latency_to_use = feedback_ms if 40 <= feedback_ms <= 600 else 250
+        latency_to_use = feedback_ms if 40 <= feedback_ms <= 600 else 350
 
         report = {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -942,6 +982,6 @@ class LaserTracker:
 
 
 if __name__ == "__main__":
-    show_gui = "--gui" in sys.argv
+    show_gui = "--gui" in sys.argv or "--debug" in sys.argv
     tracker = LaserTracker()
     tracker.run(show_debug=show_gui)

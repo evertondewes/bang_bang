@@ -40,6 +40,9 @@ var corner_frame_layer: Node2D = null
 var _gunshot_stream: AudioStream = null
 var _heartbeat_accum: float = 0.0
 var _selftest_banner: Label = null
+var _corner_canvas_layer: CanvasLayer = null
+var _calib_canvas_layer: CanvasLayer = null
+var test_mode: bool = false
 var _screen_override: int = -1
 var _screen_watch_accum: float = 0.0
 var _last_screen_count: int = -1
@@ -47,6 +50,7 @@ var _screens_ready: bool = false
 
 func _ready() -> void:
 	randomize()
+	test_mode = OS.get_cmdline_user_args().has("--autotest")
 	var mouse_mode: bool = (
 		OS.get_cmdline_user_args().has("--mouse")
 		or OS.get_cmdline_args().has("--mouse")
@@ -68,9 +72,23 @@ func _ready() -> void:
 
 	build_corner_reference_markers()
 	build_calibration_overlay()
-	_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
+	if FileAccess.file_exists(ProjectSettings.globalize_path("res://sounds/gunshot.wav")):
+		_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
+	elif FileAccess.file_exists(ProjectSettings.globalize_path("res://assets/original_sounds/shot.wav")):
+		_gunshot_stream = AssetLoaderScript.load_wav("res://assets/original_sounds/shot.wav")
 	_on_stage_ready()
-	if not windowed_mode:
+	if test_mode:
+		# Modo de teste automatizado: sem câmera/tracker/projetor; o piloto automático injeta os disparos
+		is_calibrating = false
+		if calib_overlay:
+			calib_overlay.visible = false
+		await get_tree().process_frame
+		_on_calibration_finished()
+		return
+	if windowed_mode:
+		if OS.get_name() != "Windows":
+			DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, false)
+	else:
 		await move_window_to_preferred_screen()
 	if mouse_mode:
 		is_calibrating = false
@@ -263,15 +281,17 @@ func apply_fullscreen_on_screen(screen_idx: int) -> void:
 		DisplayServer.window_set_position(screen_pos)
 		DisplayServer.window_set_size(screen_size)
 	else:
-		# No Linux (Wayland/X11), sair de fullscreen antes de trocar de tela garante que
-		# o compositor (xdg_toplevel_set_fullscreen / EWMH) mova a janela para o monitor alvo.
+		# No Linux (Wayland/X11), sair de fullscreen e ajustar tamanho ao monitor alvo evita
+		# que a janela 1920x1048 transborde um projetor 1024x768 e volte para screen=0.
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
 		DisplayServer.window_set_flag(DisplayServer.WINDOW_FLAG_BORDERLESS, false)
 		var cur_screen = DisplayServer.window_get_current_screen()
 		if screen_idx != cur_screen and screen_pos != DisplayServer.screen_get_position(cur_screen):
 			DisplayServer.window_set_current_screen(screen_idx)
-			DisplayServer.window_set_position(screen_pos + Vector2i(32, 32))
+			DisplayServer.window_set_position(screen_pos)
+		DisplayServer.window_set_size(screen_size)
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+		DisplayServer.window_move_to_foreground()
 	print("[BangBang BaseStage] Janela posicionada no projetor: pos=", DisplayServer.window_get_position(), " size=", DisplayServer.window_get_size(), " screen=", DisplayServer.window_get_current_screen())
 
 func cycle_monitor() -> void:
@@ -282,6 +302,8 @@ func cycle_monitor() -> void:
 	_screen_override = next_screen
 	print("[BangBang BaseStage] Alternando jogo para tela índice ", next_screen, " (Windows ", next_screen + 1, ")")
 	apply_fullscreen_on_screen(next_screen)
+	if not test_mode and not is_calibrating:
+		trigger_recalibration()
 
 ## Watchdog: quando o layout de telas muda (ex.: projetor Miracast conecta depois do
 ## boot), recalcula a tela ideal e move a janela para ela. Respeita a escolha manual (M).
@@ -320,9 +342,12 @@ func process_shot(_shot_pos: Vector2) -> void:
 	pass
 
 func build_corner_reference_markers() -> void:
+	_corner_canvas_layer = CanvasLayer.new()
+	_corner_canvas_layer.layer = 90
+	add_child(_corner_canvas_layer)
+
 	corner_frame_layer = Node2D.new()
-	corner_frame_layer.z_index = 90
-	add_child(corner_frame_layer)
+	_corner_canvas_layer.add_child(corner_frame_layer)
 	var marker_color = Color(0.0, 0.88, 0.98, 0.9)
 	var corners = [
 		Rect2(0, 0, 38, 8), Rect2(0, 0, 8, 38),
@@ -339,9 +364,12 @@ func build_corner_reference_markers() -> void:
 		corner_frame_layer.add_child(cr)
 
 func build_calibration_overlay() -> void:
+	_calib_canvas_layer = CanvasLayer.new()
+	_calib_canvas_layer.layer = 100
+	add_child(_calib_canvas_layer)
+
 	calib_overlay = Node2D.new()
-	calib_overlay.z_index = 100
-	add_child(calib_overlay)
+	_calib_canvas_layer.add_child(calib_overlay)
 
 	var bg_black = ColorRect.new()
 	bg_black.position = Vector2.ZERO
@@ -414,14 +442,15 @@ func build_calibration_overlay() -> void:
 	calib_overlay.add_child(calib_status_label)
 
 	_selftest_banner = Label.new()
-	_selftest_banner.z_index = 95
-	_selftest_banner.position = Vector2(460, 26)
+	_selftest_banner.position = Vector2(460, 46)
 	_selftest_banner.size = Vector2(1000, 48)
 	_selftest_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_selftest_banner.add_theme_font_size_override("font_size", 24)
 	_selftest_banner.add_theme_color_override("font_color", Color(0.0, 1.0, 0.65, 0.95))
+	_selftest_banner.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.95))
+	_selftest_banner.add_theme_constant_override("outline_size", 5)
 	_selftest_banner.visible = false
-	add_child(_selftest_banner)
+	_calib_canvas_layer.add_child(_selftest_banner)
 
 func run_startup_calibration() -> void:
 	is_calibrating = true

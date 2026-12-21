@@ -1,7 +1,21 @@
 # ATUALIZAR — BangBang Engine (base para outros projetos)
 
-**Última atualização:** 2026-12-19 · Linux/V4L2, detecção em alvos claros e independência de resolução (sincronizado do *Mad Dog II*)
+**Última atualização:** 2026-12-21 · Calibração óptica `convexHull`/`merged_hull`, V4L2 30 FPS manual (`exp=330, gain=4`), zero falsos positivos em fundo claro, Linux multi-monitor/Wayland + `--screen 1`, guarda de instância única, áudio 48 kHz + PipeWire (`audio_modo.sh`) e modo `--autotest`.
 Para projetos que usam este repositório como base. Leia antes de copiar/mergear o núcleo.
+
+## 0. Novidades da Engine (2026-12-21)
+
+- **`tracker/laser_tracker.py`:**
+  - **Exposição V4L2 30 FPS reais (`exp=330, gain=4`, fallback auto `<40`)**: elimina queda para 15 FPS e clipping branco (`255`) em webcams de notebook no Linux.
+  - **Calibração óptica robusta (`cv2.convexHull` + `MORPH_CLOSE 15x15` + `merged_hull` com prefixos `sig_contours[:k]` + blur `241x241`)**: imune a frestas abertas na moldura ciano e a luz lateral/fresta de porta — garante `calib=OK | shapes=3/3` em vez de cair em `calib=CACHE`.
+  - **Zero falsos positivos em céu claro / alvos brancos**: removido `bright_boost * 2`, piso de threshold elevado (`26..36`), exigência de `peak_pure_red >= 14` e `pure_prominence >= 12`, e suporte ao alias `--debug`.
+- **`core_engine/core/base_stage.gd`:**
+  - **Wayland/X11 multi-monitor:** `window_set_size(screen_size)` antes de `WINDOW_MODE_FULLSCREEN` + `window_move_to_foreground()` (evita transbordo para tela errada e recupera foco de teclado).
+  - **`[M]` recalibra automaticamente** ao alternar de tela.
+  - **`CanvasLayer` dedicados** (camadas `90` e `100`) para marcadores de canto, overlay de calibração e banner com contorno — sempre acima de qualquer HUD/FMV do jogo filho.
+  - **Modo `--autotest`** (`test_mode`): permite CI/testes headless automatizados sem câmera/projetor em qualquer jogo filho.
+- **`core_engine/project.godot`:** `[audio] driver/mix_rate=48000` (elimina resample/engasgos no PipeWire).
+- **Launchers Linux & Áudio PipeWire:** novos `iniciar_jogo.sh` (com **guarda de instância única** que fecha Godot/tracker órfãos antes de abrir + `--screen 1` automático quando HDMI/DP está conectado), `iniciar_jogo_mouse.sh`, `iniciar_rastreador.sh`, `calibrar_cantos.sh` e `audio_modo.sh` (`moonlight | projetor | fone | sync | status`).
 
 ## 1. Arquivos que mudaram
 

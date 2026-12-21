@@ -33,18 +33,21 @@ done
 
 # Evita duas instancias abertas ao mesmo tempo (tela congelada / porta UDP 49555 ocupada / audio misturado).
 if [[ "$IS_HEADLESS" -eq 0 ]]; then
-  if pgrep -f "$SCRIPT_DIR/core_engine" >/dev/null 2>&1 || pgrep -f "$SCRIPT_DIR/tracker/laser_tracker.py" >/dev/null 2>&1; then
+  GODOT_MATCH="godot.*--path[[:space:]]+$SCRIPT_DIR/core_engine"
+  TRACKER_MATCH="python.*$SCRIPT_DIR/tracker/laser_tracker.py"
+  if pgrep -f "$GODOT_MATCH" >/dev/null 2>&1 || pgrep -f "$TRACKER_MATCH" >/dev/null 2>&1; then
     echo "Fechando instancia anterior da BangBang Engine..."
-    pkill -TERM -f "$SCRIPT_DIR/core_engine" 2>/dev/null || true
-    pkill -TERM -f "$SCRIPT_DIR/tracker/laser_tracker.py" 2>/dev/null || true
+    pkill -TERM -f "$GODOT_MATCH" 2>/dev/null || true
+    pkill -TERM -f "$TRACKER_MATCH" 2>/dev/null || true
     sleep 0.5
-    pkill -KILL -f "$SCRIPT_DIR/core_engine" 2>/dev/null || true
-    pkill -KILL -f "$SCRIPT_DIR/tracker/laser_tracker.py" 2>/dev/null || true
+    pkill -KILL -f "$GODOT_MATCH" 2>/dev/null || true
+    pkill -KILL -f "$TRACKER_MATCH" 2>/dev/null || true
   fi
 fi
 
 # Se houver monitor externo conectado (ex.: projetor HDMI) e o usuario nao fixou tela,
 # ja passa --screen 1 direto ao Godot para abrir na tela certa desde o frame 1 (Wayland/X11).
+# Sobrescreva com BANGBANG_SCREEN=<n> ou --screen <n> em setups espelhados/3+ monitores.
 if [[ "$IS_HEADLESS" -eq 0 && "$HAS_SCREEN_ARG" -eq 0 && -z "${BANGBANG_SCREEN:-}" ]]; then
   EXT_CONN=$(grep -l '^connected$' /sys/class/drm/card*-HDMI-*/status /sys/class/drm/card*-DP-*/status 2>/dev/null | wc -l || true)
   if [[ "${EXT_CONN:-0}" -ge 1 ]]; then

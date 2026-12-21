@@ -9,6 +9,7 @@ set -euo pipefail
 #                                   capture o mesmo sink padrao (nunca preso em HDMI2)
 #   - status:                       exibe o estado atual do grafo PipeWire
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODE="${1:-status}"
 
 for cmd in pw-dump wpctl pw-link python3; do
@@ -21,12 +22,15 @@ for cmd in pw-dump wpctl pw-link python3; do
   fi
 done
 
-exec python3 - "$MODE" <<'PY'
+exec python3 - "$MODE" "$SCRIPT_DIR" <<'PY'
 import json
+import os
+import re
 import subprocess
 import sys
 
 mode = sys.argv[1].strip().lower()
+script_dir = sys.argv[2]
 
 
 def run(cmd, check=True):
@@ -122,12 +126,36 @@ def find_sunshine_captures(streams):
     return out
 
 
+def get_game_audio_needles():
+    needles = []
+    env_match = os.environ.get("BANGBANG_AUDIO_MATCH", "").strip()
+    if env_match:
+        needles.extend([part.strip().lower() for part in env_match.split(",") if part.strip()])
+    project_file = os.path.join(script_dir, "core_engine", "project.godot")
+    if os.path.isfile(project_file):
+        try:
+            with open(project_file, "r", encoding="utf-8", errors="ignore") as f:
+                m = re.search(r'^config/name\s*=\s*"([^"]+)"', f.read(), re.MULTILINE)
+                if m:
+                    proj_name = m.group(1).strip().lower()
+                    if proj_name and proj_name not in needles:
+                        needles.append(proj_name)
+        except OSError:
+            pass
+    if "bangbang" not in needles:
+        needles.append("bangbang")
+    return needles
+
+
 def find_game_streams(streams):
+    needles = get_game_audio_needles()
     out = []
     for s in streams.values():
-        if s["class"] == "Stream/Output/Audio" and (
-            "bangbang" in s["name"].lower() or "bangbang" in s["app"].lower()
-        ):
+        if s["class"] != "Stream/Output/Audio":
+            continue
+        hay_name = s["name"].lower()
+        hay_app = s["app"].lower()
+        if any(n in hay_name or n in hay_app for n in needles):
             out.append(s)
     return out
 

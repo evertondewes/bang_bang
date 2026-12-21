@@ -101,7 +101,7 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
 ### 4.3. Controle de Ruído ISO CMOS (Sem Veto Global Estreito)
 * No escuro, o auto-ganho da XWF-1080P gera granulação térmica quadro-a-quadro.
 * **Armadilha histórica corrigida:** Nunca coloque um veto global baixo como `np.count_nonzero(laser_delta > 16) < 180` — isso bloqueava 100% dos quadros no escuro.
-* O tracker aplica suavização `GaussianBlur((3, 3), 0.6)` e mede o ruído **somente dentro da máscara da projeção dilatada**. `measure_and_autofix_noise_floor` usa o percentil `99.98` e a **mediana dos picos** (imune a um quadro isolado de ajuste de exposição) para calibrar `adaptive_threshold` no intervalo **`20..34`**. O veto global amplo (`> 3500 px`) continua reservado para clarões bruscos de luz ambiente.
+* O tracker aplica suavização `GaussianBlur((3, 3), 0.6)` e mede o ruído **somente dentro da máscara da projeção dilatada**. `measure_and_autofix_noise_floor` usa o percentil `99.98` e a **mediana dos picos** (imune a um quadro isolado de ajuste de exposição) para calibrar `adaptive_threshold` no intervalo **`26..36`**. O veto global amplo (`> 3500 px`) continua reservado para clarões bruscos de luz ambiente.
 
 ### 4.4. Protocolo UDP Bidirecional (Zero Hijack de Mouse)
 * O rastreador **não move nem clica com o mouse do Windows**. Toda comunicação entre Python e Godot ocorre via UDP localhost:
@@ -140,12 +140,12 @@ Qualquer modificação futura na engine ou criação de novos jogos **DEVE** res
 ### 4.7. Detecção Sub-pixel do Laser (Excesso Vermelho + Salto Seletivo R−G)
 * `LaserTracker.compute_pair_delta()` combina duas medidas complementares do pulso de 650 nm entre dois quadros:
   * `red_excess_delta = pure_red(t) − pure_red(t−1)` — ótimo no escuro/ambiente controlado;
-  * `selective_red_jump = ΔR − ΔG`, habilitado **apenas** nos pixels com dominância real de vermelho (`pure_red ≥ 10` ou `R ≥ 205`) — capta o laser mesmo sobre **vídeo FMV claro**, onde a cena inteira muda e o excesso vermelho puro sozinho não separa o pulso do movimento.
-* Delta final: `max(red_excess_delta, gated_jump, min(ΔR, pure_red))`. Em superfícies brancas/claras saturadas (`R ≥ 235`, `ΔR ≥ 7`, `pure_red ≥ 6`), um pulso seletivo é amplificado em `2×` para compensar a compressão de R perto de 255.
-* O portão de dominância é o que mantém a regra $R \le G$ segura: sobre conteúdo FMV que respeita a paleta, o salto seletivo é zerado (medido em cena clara `R=200/G=190`: delta máx. **10**, contra piso de threshold **22** → nenhum falso positivo).
-* Validado com quadros sintéticos: um spot de `3x3 px` com `R=240, G=B=35` é detectado em `(100.5, 120.5)` para um spot real em `(100, 120)` — erro sub-pixel < 1 px, `score=1030`.
-* `compute_pure_red()` passou a devolver também `g_clean`, e `detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pure_red, ...)` carrega os três canais entre pares de quadros.
-* `detect_laser_in_pair()` aceita também o ramo `bright_ok` em superfícies muito claras (`local_bg_r ≥ 200`, `peak_r ≥ 242`, pulso mínimo menor) e preserva o portão rigoroso para superfícies normais.
+  * `selective_red_jump = ΔR − ΔG`, habilitado **apenas** nos pixels com dominância real de vermelho (`pure_red ≥ 12` ou `r_clean ≥ 240 & pure_red ≥ 8`) — capta o laser mesmo sobre **vídeo FMV claro**, onde a cena inteira muda e o excesso vermelho puro sozinho não separa o pulso do movimento.
+* Delta final: `max(red_excess_delta, gated_jump, min(ΔR, pure_red))`. (Em 2026-12-21, a amplificação `bright_boost 2×` foi removida para eliminar falsos positivos em céu claro/alvos brancos; veja [`ATUALIZAR.md`](ATUALIZAR.md).)
+* O portão de dominância é o que mantém a regra $R \le G$ segura: sobre conteúdo FMV que respeita a paleta, o salto seletivo é zerado.
+* Validado com quadros sintéticos: um spot de `3x3 px` com `R=240, G=B=35` é detectado com erro sub-pixel < 1 px (`score=1050`), e transições claras `R ≤ G` / flashes brancos `220→250` geram zero falso positivo.
+* `compute_pure_red()` devolve `(r, r_clean, g_clean, pure_red)`, e `detect_laser_in_pair(prev_r_clean, prev_g_clean, prev_pure_red, ...)` carrega os três canais entre pares de quadros.
+* `detect_laser_in_pair()` aceita também o ramo `bright_ok` em superfícies muito claras (`peak_pure_red ≥ 14`, `pure_prominence ≥ 12`, `spatial_prominence ≥ 10`, `peak_delta ≥ thresh_val`).
 * A máscara da projeção é dilatada em **6 px** (`kernel 13×13`), preservando tiros junto às bordas; `map_to_screen()` continua limitando a coordenada à tela.
 * **Origem:** desenvolvido no projeto *Mad Dog McCree* (FMV claro em tela cheia) e portado de volta para a engine em 2026-12-12.
 
@@ -184,8 +184,9 @@ Para criar qualquer novo jogo (ex: *Duck Hunt*, *Mad Dog McCree*, *Wild Gunman*,
 
 ### Como Executar
 * **Pelo Usuário (Desktop Real):** Executar `D:\projetos\Engine_BangBang\iniciar_jogo.bat`.
-* **Linux (X11 ou Wayland), a partir da raiz do projeto:** `godot --path core_engine` — a engine escolhe automaticamente uma tela externa quando existir. Para testar sem câmera: `godot --path core_engine -- --mouse` (ou `BANGBANG_MOUSE=1`). Para forçar janela: `godot --path core_engine -- --windowed`.
-* **Flags de depuração:** `-- --mouse` / `BANGBANG_MOUSE=1` para fallback de mouse; `-- --windowed` para não ocupar a tela inteira; `-- --screen N` (ou `BANGBANG_SCREEN=N`) para escolher a tela no Windows.
+* **Linux (X11 ou Wayland), a partir da raiz do projeto:** `./iniciar_jogo.sh` (ou `./iniciar_jogo_mouse.sh`, `./iniciar_rastreador.sh`, `./calibrar_cantos.sh`; áudio PipeWire gerenciado por `./audio_modo.sh`). Também aceita `godot --path core_engine`, `-- --mouse` (`BANGBANG_MOUSE=1`), `-- --windowed` e `-- --autotest`.
+* **Flags de depuração:** `-- --mouse` / `BANGBANG_MOUSE=1` para fallback de mouse; `-- --windowed` para não ocupar a tela inteira; `-- --autotest` para CI/testes headless; `-- --screen N` (ou `BANGBANG_SCREEN=N`) para escolher a tela.
+* **Áudio Linux (`project.godot` + `audio_modo.sh`):** `driver/mix_rate=48000`; `BANGBANG_AUDIO=moonlight|projetor|fone|sync` e `BANGBANG_AUDIO_MATCH=<nome>` para jogos derivados.
 * **Validação Headless de Compilação GDScript + Python (para Agentes de IA):**
   ```powershell
   godot --headless --path "D:\projetos\Engine_BangBang\core_engine" --quit

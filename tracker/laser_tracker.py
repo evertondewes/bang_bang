@@ -1,10 +1,12 @@
 """
-BangBang Engine - Laser Tracker Universal com Autoteste Inicial Otimizado & Autofix (v1.0 Baseline + FMV)
+BangBang Engine - Laser Tracker Universal com Autoteste Inicial Otimizado & Autofix
+Suporte cross-platform: Windows 11 (DirectShow / VID_1BCF) e Linux (V4L2 30 FPS manual exp=330, gain=4, fallback auto).
 Fluxo de Inicialização (< 2.5s):
-1. [AUTOFIX PID & USB] Encerra instâncias órfãs anteriores e localiza diretamente a XWF-1080P (VID_1BCF) via COM DirectShow,
-   sem jamais acionar a câmera virtual do celular (Phone Link) ou OBS.
-2. [AUTOFIX NOISE FLOOR] Mede o piso de ruído térmico/ISO real do sensor CMOS e calibra o detection_threshold ótimo.
-3. [AUTOTESTE DE PROJEÇÃO & FORMAS] Lê a moldura ciano (contorno fechado imune a ruído) e verifica as 3 formas
+1. [AUTOFIX PID & USB] Encerra instâncias órfãs anteriores e localiza a câmera:
+   - Windows: diretamente a XWF-1080P (VID_1BCF) via COM DirectShow, sem acionar câmeras virtuais (Phone Link / OBS).
+   - Linux: enumera `/sys/class/video4linux/video*` via V4L2, ignora IR/virtuais e prioriza XWF-1080P / USB externa.
+2. [AUTOFIX NOISE FLOOR] Mede o piso de ruído térmico/ISO real do sensor CMOS dentro da máscara e calibra o detection_threshold ótimo (26..36).
+3. [AUTOTESTE DE PROJEÇÃO & FORMAS] Lê a moldura ciano (`convexHull` / `merged_hull`, imune a frestas e luz lateral) e verifica as 3 formas
    geométricas projetadas pelo Godot (Quadrado Esquerdo, Triângulo Topo, Círculo Direito) no espaço 1920x1080.
    - Se a projeção não estiver visível na parede, envia SWAP_MONITOR para o Godot pular para a tela do projetor!
 4. [AUTOTESTE DE FEEDBACK & TIRO SINTÉTICO] Solicita desligamento das formas internas para medir a latência real
@@ -875,7 +877,7 @@ class LaserTracker:
             except Exception:
                 pass
 
-        self.adaptive_threshold = max(22, int(self.config.get("detection_threshold", 28)))
+        self.adaptive_threshold = max(26, int(self.config.get("detection_threshold", 28)))
         print("=== BangBang Engine Laser Tracker + Autoteste Inicial ===")
 
         # Executa o Autoteste Inicial Otimizado + Autofix

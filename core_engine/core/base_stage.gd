@@ -72,9 +72,9 @@ func _ready() -> void:
 
 	build_corner_reference_markers()
 	build_calibration_overlay()
-	if FileAccess.file_exists(ProjectSettings.globalize_path("res://sounds/gunshot.wav")):
+	if ResourceLoader.exists("res://sounds/gunshot.wav") or FileAccess.file_exists("res://sounds/gunshot.wav"):
 		_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
-	elif FileAccess.file_exists(ProjectSettings.globalize_path("res://assets/original_sounds/shot.wav")):
+	elif ResourceLoader.exists("res://assets/original_sounds/shot.wav") or FileAccess.file_exists("res://assets/original_sounds/shot.wav"):
 		_gunshot_stream = AssetLoaderScript.load_wav("res://assets/original_sounds/shot.wav")
 	_on_stage_ready()
 	if test_mode:

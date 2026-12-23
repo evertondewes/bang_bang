@@ -52,6 +52,10 @@ var calib_shapes_node: Node2D = null
 var calib_status_label: Label = null
 var corner_frame_layer: Node2D = null
 var _gunshot_stream: AudioStream = null
+var _flamethrower_stream: AudioStream = null
+var _flamethrower_player: AudioStreamPlayer = null
+var _flamethrower_stop_ms: int = 0
+var _flamethrower_fading: bool = false
 var _heartbeat_accum: float = 0.0
 var _selftest_banner: Label = null
 var _corner_canvas_layer: CanvasLayer = null
@@ -98,6 +102,14 @@ func _ready() -> void:
 		_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
 	elif ResourceLoader.exists("res://assets/original_sounds/shot.wav") or FileAccess.file_exists("res://assets/original_sounds/shot.wav"):
 		_gunshot_stream = AssetLoaderScript.load_wav("res://assets/original_sounds/shot.wav")
+	if ResourceLoader.exists("res://sounds/flamethrower.wav") or FileAccess.file_exists("res://sounds/flamethrower.wav"):
+		_flamethrower_stream = AssetLoaderScript.load_wav("res://sounds/flamethrower.wav")
+	else:
+		_flamethrower_stream = _build_flamethrower_stream()
+	_flamethrower_player = AudioStreamPlayer.new()
+	_flamethrower_player.stream = _flamethrower_stream
+	_flamethrower_player.volume_db = -2.0
+	add_child(_flamethrower_player)
 	_on_stage_ready()
 	if test_mode:
 		# Modo de teste automatizado: sem câmera/tracker/projetor; o piloto automático injeta os disparos
@@ -570,6 +582,18 @@ func _process(delta: float) -> void:
 		_screen_watch_accum = 0.0
 		keep_window_on_preferred_screen()
 
+	if _flamethrower_player and _flamethrower_player.playing:
+		var now_ft: int = Time.get_ticks_msec()
+		if now_ft >= _flamethrower_stop_ms:
+			_flamethrower_fading = true
+			_flamethrower_player.volume_db = move_toward(_flamethrower_player.volume_db, -42.0, delta * 95.0)
+			if _flamethrower_player.volume_db <= -40.0:
+				_flamethrower_player.stop()
+				_flamethrower_fading = false
+		elif _flamethrower_fading:
+			_flamethrower_fading = false
+			_flamethrower_player.volume_db = -2.0
+
 	while udp.get_available_packet_count() > 0:
 		var pkt = udp.get_packet().get_string_from_utf8().strip_edges()
 		if pkt.begins_with("STATUS:"):
@@ -692,6 +716,8 @@ func get_weapon_name(w: WeaponType = weapon_type) -> String:
 func set_weapon_type(new_type: WeaponType, show_banner: bool = true) -> void:
 	weapon_type = new_type
 	_last_flame_pos = Vector2(-1, -1)
+	if weapon_type != WeaponType.FLAMETHROWER:
+		_stop_flamethrower_sound()
 	print("[BangBang Weapon] Arma ativa -> ", get_weapon_name(weapon_type))
 	if show_banner:
 		_show_status_banner("ARMA: " + get_weapon_name(weapon_type), 2.2)
@@ -750,6 +776,7 @@ func _fire_flamethrower(shot_pos: Vector2, trigger_hit: bool) -> void:
 	_last_flame_time_ms = now_ms
 
 	_spawn_flame_trail(shot_pos, prev_pos if connected else Vector2(-1, -1))
+	play_flamethrower_sound()
 	if trigger_hit:
 		process_shot(shot_pos)
 
@@ -878,9 +905,14 @@ func find_hit_target(container: Node, shot_pos: Vector2, tolerance_bonus: float 
 					hit_target = child
 	return hit_target
 
-## Reproduz som de tiro imediatamente ao detectar o disparo do laser
+## Reproduz som de tiro imediatamente ao detectar o disparo do laser (ou jato de fogo no lança-chamas)
 func play_shot_sound() -> void:
-	if not enable_shot_sound or _gunshot_stream == null:
+	if not enable_shot_sound:
+		return
+	if weapon_type == WeaponType.FLAMETHROWER:
+		play_flamethrower_sound()
+		return
+	if _gunshot_stream == null:
 		return
 	var sfx = AudioStreamPlayer.new()
 	sfx.stream = _gunshot_stream
@@ -889,6 +921,73 @@ func play_shot_sound() -> void:
 	add_child(sfx)
 	sfx.finished.connect(sfx.queue_free)
 	sfx.play()
+
+## Mantém ativo um rugido contínuo de lança-chamas com fade-out suave ao parar de disparar
+func play_flamethrower_sound(hold_ms: int = 460) -> void:
+	if not enable_shot_sound or _flamethrower_player == null or _flamethrower_stream == null:
+		return
+	_flamethrower_stop_ms = Time.get_ticks_msec() + hold_ms
+	_flamethrower_fading = false
+	_flamethrower_player.volume_db = -2.0
+	_flamethrower_player.pitch_scale = randf_range(0.94, 1.06)
+	if not _flamethrower_player.playing:
+		_flamethrower_player.play()
+
+func _stop_flamethrower_sound() -> void:
+	if _flamethrower_player and _flamethrower_player.playing:
+		_flamethrower_player.stop()
+	_flamethrower_fading = false
+	_flamethrower_stop_ms = 0
+
+## Sintetiza um loop procedural de lança-chamas (22050 Hz, 16-bit mono, 2.0s) sem exigir arquivo externo
+func _build_flamethrower_stream() -> AudioStreamWAV:
+	var sample_rate: int = 22050
+	var duration_sec: float = 2.0
+	var num_samples: int = int(sample_rate * duration_sec)
+	var data := PackedByteArray()
+	data.resize(num_samples * 2)
+
+	var lp_low: float = 0.0
+	var lp_mid: float = 0.0
+	var lp_prev: float = 0.0
+	var crackle: float = 0.0
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 6502
+
+	for i in range(num_samples):
+		var t: float = float(i) / float(sample_rate)
+		var white: float = rng.randf_range(-1.0, 1.0)
+		# Rugido grave/médio turbulento (jato de gás + fogo)
+		lp_low = lp_low * 0.94 + white * 0.06
+		lp_mid = lp_mid * 0.72 + white * 0.28
+		var band: float = lp_mid - lp_prev * 0.65
+		lp_prev = lp_mid
+		# Oscilação orgânica da chama (flutter)
+		var flutter: float = 0.78 + 0.22 * sin(t * TAU * 7.0) * sin(t * TAU * 2.5 + 0.7)
+		# Pequenos estalos de combustão (crackle)
+		if rng.randf() < 0.0025:
+			crackle = rng.randf_range(0.35, 0.85)
+		else:
+			crackle *= 0.985
+		var sample: float = (lp_low * 2.6 + band * 0.95) * flutter + white * crackle * 0.28
+		# Crossfade curto nas pontas para loop sem clique
+		if i < 256:
+			sample *= float(i) / 256.0
+		elif i > num_samples - 256:
+			sample *= float(num_samples - i) / 256.0
+		var s16: int = clampi(int(sample * 24000.0), -32767, 32767)
+		data[i * 2] = s16 & 0xFF
+		data[i * 2 + 1] = (s16 >> 8) & 0xFF
+
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = sample_rate
+	wav.stereo = false
+	wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	wav.loop_begin = 0
+	wav.loop_end = num_samples
+	wav.data = data
+	return wav
 
 ## Flash ciano discreto (R=0) + som de tiro que dão feedback imediato ao detectar o laser
 func flash_screen_on_shot(fx_parent: Node) -> void:

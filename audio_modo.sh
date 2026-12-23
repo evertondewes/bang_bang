@@ -171,6 +171,8 @@ def describe_mode(sink_name):
         return "HDMI2 (desconectado — EVITAR)"
     if "Headphones" in sink_name:
         return "FONE (Headphones)"
+    if "Speaker" in sink_name:
+        return "NOTEBOOK (Speaker)"
     return sink_name
 
 

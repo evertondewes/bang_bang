@@ -20,11 +20,25 @@ const CALIB_BG_COLOR: Color = Color(0.0, 0.0, 0.0, 1.0)
 ## Se ela não existir, cai para a Tela 1.
 const DEFAULT_SCREEN_NUMBER: int = 3
 
+enum WeaponType {
+	NORMAL = 0,
+	MACHINE_GUN = 1,
+	FLAMETHROWER = 2,
+}
+
 @export var allow_mouse_debug: bool = false
 @export var enable_shot_screen_flash: bool = true
 @export var enable_shot_sound: bool = true
 @export var shot_marker_duration_sec: float = 0.30
 @export var shot_marker_screen_ratio: float = 0.0115 # Proporção +15% maior (~1.15% da tela)
+## Arma inicial padrão (sempre NORMAL por padrão; pode ser alterada no Inspetor ou via código/F9).
+@export var weapon_type: WeaponType = WeaponType.NORMAL
+@export var machine_gun_burst_count: int = 4
+@export var machine_gun_burst_interval_sec: float = 0.065
+@export var machine_gun_spread_px: float = 28.0
+@export var flamethrower_trail_count: int = 10
+@export var flamethrower_trail_duration_sec: float = 0.55
+@export var flamethrower_radius_px: float = 52.0
 ## Tela fixa (0-based) onde o jogo deve abrir. -1 = usa BANGBANG_SCREEN ou a Tela 3 padrão.
 ## No Windows, "Tela 3" das Configurações de Vídeo equivale ao índice 2.
 @export var preferred_screen_index: int = -1
@@ -42,6 +56,12 @@ var _heartbeat_accum: float = 0.0
 var _selftest_banner: Label = null
 var _corner_canvas_layer: CanvasLayer = null
 var _calib_canvas_layer: CanvasLayer = null
+var _weapon_fx_canvas_layer: CanvasLayer = null
+var _weapon_fx_layer: Node2D = null
+var _last_flame_pos: Vector2 = Vector2(-1, -1)
+var _last_flame_time_ms: int = 0
+var _last_mouse_hold_fire_ms: int = 0
+var _last_mouse_trail_ms: int = 0
 var test_mode: bool = false
 var _screen_override: int = -1
 var _screen_watch_accum: float = 0.0
@@ -70,8 +90,10 @@ func _ready() -> void:
 
 	cmd_udp.set_dest_address("127.0.0.1", CALIB_CMD_PORT)
 
+	build_weapon_fx_layer()
 	build_corner_reference_markers()
 	build_calibration_overlay()
+	_apply_weapon_env_override()
 	if ResourceLoader.exists("res://sounds/gunshot.wav") or FileAccess.file_exists("res://sounds/gunshot.wav"):
 		_gunshot_stream = AssetLoaderScript.load_wav("res://sounds/gunshot.wav")
 	elif ResourceLoader.exists("res://assets/original_sounds/shot.wav") or FileAccess.file_exists("res://assets/original_sounds/shot.wav"):
@@ -589,7 +611,7 @@ func _process(delta: float) -> void:
 			var sx = float(parts[0])
 			var sy = float(parts[1])
 			BaseTargetScript.last_shot_is_mouse = false
-			process_shot(Vector2(sx, sy))
+			_fire_weapon_shot(Vector2(sx, sy))
 
 func _apply_selftest_report(pkt: String) -> void:
 	print("[BangBang Autoteste] ", pkt)
@@ -619,6 +641,10 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed:
 		if event.keycode == KEY_ESCAPE:
 			exit_game()
+		elif event.keycode == KEY_F9 and not event.echo:
+			cycle_weapon_type()
+		elif event.keycode == KEY_F10 and not event.echo:
+			cycle_audio_output()
 		elif event.keycode == KEY_F11 or event.keycode == KEY_F:
 			toggle_fullscreen()
 		elif event.keycode == KEY_M:
@@ -628,7 +654,208 @@ func _input(event: InputEvent) -> void:
 	elif allow_mouse_debug and event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		if not is_calibrating:
 			BaseTargetScript.last_shot_is_mouse = true
-			process_shot(get_viewport().get_mouse_position())
+			_fire_weapon_shot(get_viewport().get_mouse_position())
+	elif allow_mouse_debug and event is InputEventMouseMotion and (event.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+		if not is_calibrating:
+			_handle_mouse_drag_weapon(get_viewport().get_mouse_position())
+
+func build_weapon_fx_layer() -> void:
+	if _weapon_fx_canvas_layer != null:
+		return
+	_weapon_fx_canvas_layer = CanvasLayer.new()
+	_weapon_fx_canvas_layer.layer = 80
+	add_child(_weapon_fx_canvas_layer)
+	_weapon_fx_layer = Node2D.new()
+	_weapon_fx_layer.name = "WeaponFXLayer"
+	_weapon_fx_canvas_layer.add_child(_weapon_fx_layer)
+
+func _apply_weapon_env_override() -> void:
+	var raw: String = OS.get_environment("BANGBANG_WEAPON").strip_edges().to_lower()
+	if raw == "":
+		return
+	if raw in ["normal", "0", "pistola", "padrao"]:
+		weapon_type = WeaponType.NORMAL
+	elif raw in ["metralhadora", "machine_gun", "mg", "1"]:
+		weapon_type = WeaponType.MACHINE_GUN
+	elif raw in ["lanca_chamas", "lancachamas", "chamas", "fogo", "flamethrower", "flame", "2"]:
+		weapon_type = WeaponType.FLAMETHROWER
+
+func get_weapon_name(w: WeaponType = weapon_type) -> String:
+	match w:
+		WeaponType.MACHINE_GUN:
+			return "METRALHADORA"
+		WeaponType.FLAMETHROWER:
+			return "LANCA-CHAMAS"
+		_:
+			return "TIRO NORMAL"
+
+func set_weapon_type(new_type: WeaponType, show_banner: bool = true) -> void:
+	weapon_type = new_type
+	_last_flame_pos = Vector2(-1, -1)
+	print("[BangBang Weapon] Arma ativa -> ", get_weapon_name(weapon_type))
+	if show_banner:
+		_show_status_banner("ARMA: " + get_weapon_name(weapon_type), 2.2)
+
+func cycle_weapon_type() -> void:
+	var next_idx: int = (int(weapon_type) + 1) % 3
+	set_weapon_type(next_idx as WeaponType, true)
+
+func _fire_weapon_shot(shot_pos: Vector2) -> void:
+	match weapon_type:
+		WeaponType.MACHINE_GUN:
+			_fire_machine_gun_burst(shot_pos)
+		WeaponType.FLAMETHROWER:
+			_fire_flamethrower(shot_pos, true)
+		_:
+			process_shot(shot_pos)
+
+func _handle_mouse_drag_weapon(pos: Vector2) -> void:
+	var now_ms: int = Time.get_ticks_msec()
+	if weapon_type == WeaponType.FLAMETHROWER:
+		if now_ms - _last_mouse_trail_ms >= 35:
+			_last_mouse_trail_ms = now_ms
+			var do_hit: bool = (now_ms - _last_mouse_hold_fire_ms >= 90)
+			if do_hit:
+				_last_mouse_hold_fire_ms = now_ms
+			BaseTargetScript.last_shot_is_mouse = true
+			_fire_flamethrower(pos, do_hit)
+	elif weapon_type == WeaponType.MACHINE_GUN:
+		if now_ms - _last_mouse_hold_fire_ms >= 85:
+			_last_mouse_hold_fire_ms = now_ms
+			BaseTargetScript.last_shot_is_mouse = true
+			var jitter: Vector2 = Vector2(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0)) * (machine_gun_spread_px * 0.55)
+			process_shot(pos + jitter)
+
+func _fire_machine_gun_burst(shot_pos: Vector2) -> void:
+	var burst: int = maxi(1, machine_gun_burst_count)
+	var interval: float = maxf(0.025, machine_gun_burst_interval_sec)
+	var spread: float = maxf(0.0, machine_gun_spread_px)
+	for i in range(burst):
+		if not is_inside_tree():
+			return
+		var target_pos: Vector2 = shot_pos
+		if i > 0 and spread > 0.0:
+			var ang: float = randf_range(0.0, TAU)
+			var dist: float = randf_range(spread * 0.25, spread)
+			target_pos += Vector2(cos(ang), sin(ang)) * dist
+		process_shot(target_pos)
+		if i < burst - 1:
+			await get_tree().create_timer(interval).timeout
+
+func _fire_flamethrower(shot_pos: Vector2, trigger_hit: bool) -> void:
+	var now_ms: int = Time.get_ticks_msec()
+	var prev_pos: Vector2 = _last_flame_pos
+	var connected: bool = prev_pos.x >= 0.0 and (now_ms - _last_flame_time_ms) <= 1200
+	_last_flame_pos = shot_pos
+	_last_flame_time_ms = now_ms
+
+	_spawn_flame_trail(shot_pos, prev_pos if connected else Vector2(-1, -1))
+	if trigger_hit:
+		process_shot(shot_pos)
+
+## Gera rastro de fogo opticamente seguro (R <= G) para evitar auto-disparo no detector de laser vermelho.
+func _spawn_flame_trail(pos: Vector2, prev_pos: Vector2) -> void:
+	if _weapon_fx_layer == null:
+		build_weapon_fx_layer()
+	if _weapon_fx_layer == null:
+		return
+
+	var base_r: float = maxf(18.0, flamethrower_radius_px)
+	var duration: float = maxf(0.20, flamethrower_trail_duration_sec)
+	var count: int = maxi(3, flamethrower_trail_count)
+
+	if prev_pos.x >= 0.0 and prev_pos.distance_to(pos) > 4.0:
+		# Conecta o disparo anterior ao atual formando um rastro contínuo de fogo
+		for i in range(count):
+			var t: float = float(i) / float(maxi(1, count - 1))
+			var p: Vector2 = prev_pos.lerp(pos, t) + Vector2(randf_range(-10.0, 10.0), randf_range(-10.0, 10.0))
+			_spawn_flame_puff(p, base_r * randf_range(0.55, 0.95), duration * randf_range(0.65, 1.05))
+	else:
+		# Disparo isolado: pluma flamejante curta ao redor do ponto atingido
+		for i in range(count):
+			var drift: Vector2 = Vector2(randf_range(-base_r * 0.45, base_r * 0.45), -float(i) * (base_r * 0.22) + randf_range(-8.0, 8.0))
+			var size_scale: float = lerpf(1.0, 0.42, float(i) / float(maxi(1, count - 1)))
+			_spawn_flame_puff(pos + drift, base_r * size_scale, duration * randf_range(0.65, 1.15))
+
+func _spawn_flame_puff(pos: Vector2, radius: float, duration: float) -> void:
+	var puff := Node2D.new()
+	puff.position = pos
+	puff.z_index = 60
+	_weapon_fx_layer.add_child(puff)
+
+	# Paleta de fogo com R <= G (zero excesso vermelho puro para a câmera XWF-1080P):
+	# externo dourado-esverdeado, meio amarelo quente, núcleo branco-ciano incandescente.
+	var outer := Polygon2D.new()
+	outer.color = Color(0.84, 0.88, 0.06, 0.72)
+	outer.polygon = _make_flame_poly(radius, 10)
+	puff.add_child(outer)
+
+	var mid := Polygon2D.new()
+	mid.color = Color(0.95, 0.98, 0.22, 0.82)
+	mid.polygon = _make_flame_poly(radius * 0.62, 8)
+	puff.add_child(mid)
+
+	var core := Polygon2D.new()
+	core.color = Color(0.92, 1.0, 0.78, 0.90)
+	core.polygon = _make_flame_poly(radius * 0.30, 6)
+	puff.add_child(core)
+
+	var rise_vec := Vector2(randf_range(-18.0, 18.0), -randf_range(35.0, 85.0))
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(puff, "position", pos + rise_vec, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.tween_property(puff, "scale", Vector2(0.35, 1.45), duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.tween_property(puff, "modulate:a", 0.0, duration).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.chain().tween_callback(puff.queue_free)
+
+func _make_flame_poly(radius: float, sides: int) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in range(sides):
+		var ang: float = (float(i) / float(sides)) * TAU
+		var r: float = radius * randf_range(0.70, 1.18)
+		pts.append(Vector2(cos(ang), sin(ang)) * r)
+	return pts
+
+var _banner_tween: Tween = null
+
+func _show_status_banner(text: String, duration: float = 2.8) -> void:
+	if _selftest_banner == null:
+		return
+	if _banner_tween and _banner_tween.is_valid():
+		_banner_tween.kill()
+	_selftest_banner.text = text
+	_selftest_banner.visible = true
+	_selftest_banner.modulate.a = 1.0
+	_banner_tween = create_tween()
+	_banner_tween.tween_interval(duration)
+	_banner_tween.tween_property(_selftest_banner, "modulate:a", 0.0, 0.5)
+	_banner_tween.tween_callback(func(): _selftest_banner.visible = false)
+
+func cycle_audio_output() -> void:
+	if OS.get_name() == "Windows":
+		print("[BangBang Audio] Troca de saida via F10 disponivel apenas no Linux (PipeWire).")
+		_show_status_banner("AUDIO: F10 disponivel apenas no Linux (PipeWire)")
+		return
+	var script_path: String = ProjectSettings.globalize_path("res://../audio_modo.sh")
+	if not FileAccess.file_exists(script_path):
+		print("[BangBang Audio] audio_modo.sh nao encontrado em: ", script_path)
+		_show_status_banner("AUDIO: audio_modo.sh nao encontrado")
+		return
+	var output: Array = []
+	var code: int = OS.execute("bash", [script_path, "next"], output, true)
+	var combined: String = "\n".join(output).strip_edges()
+	if code != 0:
+		printerr("[BangBang Audio] Falha ao trocar saida (code=", code, "): ", combined)
+		_show_status_banner("AUDIO: falha ao trocar saida")
+		return
+	var mode_label: String = "ALTERNADO"
+	for line in combined.split("\n"):
+		var clean: String = line.strip_edges()
+		if clean.begins_with("[Audio] Modo ativo:"):
+			mode_label = clean.substr("[Audio] Modo ativo:".length()).strip_edges()
+			break
+	print("[BangBang Audio] Saida alternada -> ", mode_label)
+	_show_status_banner("AUDIO: " + mode_label)
 
 func toggle_fullscreen() -> void:
 	if DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN:

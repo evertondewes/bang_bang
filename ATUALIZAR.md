@@ -46,7 +46,8 @@ Leia este arquivo antes de copiar/mergear o núcleo.
 - **Multi-monitor Windows:** `BANGBANG_SCREEN` (env) > `preferred_screen_index` (Inspetor) > `-- --screen N` > Tela 3 (ou projetor provável não primário ≥ 800×600). Espera até `BANGBANG_SCREEN_WAIT` (`12 s` padrão no Windows). Log em `user://display.log`.
 - **Multi-monitor Linux (Wayland/X11):** sem override explícito, `get_requested_screen_index()` retorna `-1` (automático) e `get_screen_wait_timeout()` retorna `0.0`. `apply_fullscreen_on_screen()` aplica `window_set_size(screen_size)` antes de `WINDOW_MODE_FULLSCREEN` e chama `window_move_to_foreground()`.
 - **`[M]` (`cycle_monitor()`):** dispara `trigger_recalibration()` automaticamente ao trocar de monitor (exceto em `test_mode` ou se já calibrando).
-- **`CanvasLayer` dedicados:** `layer=90` (marcadores de canto) e `layer=100` (overlay de calibração e banner com contorno `outline_size=5`), sempre acima de HUD/FMV do jogo filho.
+- **`CanvasLayer` dedicados:** `layer=80` (FX de armas / rastro de fogo), `layer=90` (marcadores de canto) e `layer=100` (overlay de calibração e banner com contorno `outline_size=5`), sempre acima de HUD/FMV do jogo filho.
+- **Tipos de arma (`WeaponType`) e tecla `F9`:** todo jogo começa em `WeaponType.NORMAL` (padrão configurável via `@export var weapon_type`, `set_weapon_type()` ou env `BANGBANG_WEAPON`). A tecla **`F9`** alterna ciclicamente **Tiro Normal → Metralhadora (rajada) → Lança-chamas (rastro de fogo $R \le G$, opticamente seguro para a câmera) → Tiro Normal**, com aviso no banner. Em modo mouse, arrastar com o botão pressionado também dispara contínuo na metralhadora e no lança-chamas.
 - **Overlay de calibração:** permanece visível até receber `CALIBRATED` (limite `20 s`).
 - **Flags CLI / env:**
   - `-- --mouse` / `BANGBANG_MOUSE=1`: ativa `allow_mouse_debug` e pula a calibração.
@@ -58,7 +59,7 @@ Leia este arquivo antes de copiar/mergear o núcleo.
 
 ### Launchers Linux e Áudio
 - **`iniciar_jogo.sh`:** fecha instâncias órfãs do Godot/tracker deste diretório (`godot.*--path <SCRIPT_DIR>/core_engine` e `python.*<SCRIPT_DIR>/tracker/laser_tracker.py`), sincroniza áudio via `audio_modo.sh` e passa `--screen 1` quando há HDMI/DP conectado (sobrescritível por `BANGBANG_SCREEN=<n>` ou `--screen <n>`).
-- **`audio_modo.sh`:** modos `moonlight | projetor | fone | sync | status`. Em `find_game_streams()`, filtra streams por:
+- **`audio_modo.sh`:** modos `moonlight | projetor | fone | next | sync | status`. O modo `next` alterna ciclicamente `fone` (notebook) → `projetor` (`HDMI1`) → `moonlight` (`sink-sunshine-stereo`) → `fone`, pulando saídas ausentes. Em `find_game_streams()`, filtra streams por:
   1. `BANGBANG_AUDIO_MATCH` (env, termos separados por vírgula),
   2. `config/name` lido de `core_engine/project.godot`,
   3. fallback `"bangbang"`.

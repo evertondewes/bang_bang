@@ -197,6 +197,8 @@ Para criar qualquer novo jogo (ex: *Duck Hunt*, *Mad Dog McCree*, *Wild Gunman*,
 ### Atalhos de Teclado Integrados em Todo Jogo (`BaseStage`)
 * **`T` ou `C`:** Re-executa o Autoteste Óptico + Autofix (recalibra cantos, ruído e latência Miracast).
 * **`M`:** Alterna o jogo entre monitores conectados.
+* **`F9`:** Alterna ciclicamente o tipo de arma (`WeaponType`): Tiro Normal (padrão) → Metralhadora (rajada) → Lança-chamas (rastro de fogo $R \le G$) → Tiro Normal.
+* **`F10`:** Alterna ciclicamente a saída de áudio no Linux (`audio_modo.sh next`): Notebook (`fone`) → Projetor (`HDMI1`) → Sunshine + Moonlight (`sink-sunshine-stereo`) → Notebook.
 * **`F` ou `F11`:** Alterna entre modo Janela e Tela Cheia.
 * **`ESC`:** Encerra o jogo limpamente e envia `"QUIT"` via UDP para liberar a câmera USB imediatamente.
 

@@ -256,7 +256,22 @@ def print_status():
             if default_sink_name and srcs != [default_sink_name]:
                 print("  AVISO: Sunshine esta capturando um sink diferente do padrao! Rode: ./audio_modo.sh sync")
 
-    print("\nUso: ./audio_modo.sh [moonlight | projetor | fone | sync | status]")
+    print("\nUso: ./audio_modo.sh [moonlight | projetor | fone | next | sync | status]")
+
+
+def detect_mode_key(sink_name):
+    if not sink_name:
+        return None
+    if sink_name == "sink-sunshine-stereo":
+        return "moonlight"
+    if "HDMI1" in sink_name:
+        return "projetor"
+    if "Headphones" in sink_name or "Speaker" in sink_name:
+        return "fone"
+    return None
+
+
+CYCLE_ORDER = ("fone", "projetor", "moonlight")
 
 
 if mode in ("status", "info"):
@@ -284,6 +299,22 @@ elif mode in ("fone", "headphones", "local"):
     target = find_sink(sinks, "fone")
     if not target:
         print("[Audio] Erro: sink Headphones/Speaker nao encontrado no PipeWire.", file=sys.stderr)
+        sys.exit(1)
+    route_to_sink(target)
+elif mode in ("next", "cycle", "proximo"):
+    data = dump_pw()
+    sinks, _, _, default_sink_name = parse_state(data)
+    cur_key = detect_mode_key(default_sink_name)
+    start_idx = (CYCLE_ORDER.index(cur_key) + 1) if cur_key in CYCLE_ORDER else 0
+    target = None
+    for offset in range(len(CYCLE_ORDER)):
+        cand_key = CYCLE_ORDER[(start_idx + offset) % len(CYCLE_ORDER)]
+        cand_sink = find_sink(sinks, cand_key)
+        if cand_sink:
+            target = cand_sink
+            break
+    if not target:
+        print("[Audio] Erro: nenhuma saida de audio disponivel (fone/projetor/moonlight).", file=sys.stderr)
         sys.exit(1)
     route_to_sink(target)
 elif mode == "sync":
@@ -314,6 +345,6 @@ elif mode == "sync":
             run(["wpctl", "set-mute", str(sn["id"]), "0"], check=False)
         print(f"[Audio] OK: {describe_mode(target['name'])} (sink={target['name']})")
 else:
-    print(f"[Audio] Modo invalido: '{mode}'. Use: moonlight | projetor | fone | sync | status", file=sys.stderr)
+    print(f"[Audio] Modo invalido: '{mode}'. Use: moonlight | projetor | fone | next | sync | status", file=sys.stderr)
     sys.exit(2)
 PY
